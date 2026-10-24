@@ -77,7 +77,8 @@ configurations, the privilege and kernel-version tables, and the test gates.
 anything disagrees with prose.
 
 [examples/](examples) — `batch_to_worker` reads a batch, copies it once and parses
-it on a worker thread; `prelude_usage` is the shortest path in.
+it on a worker thread; `prelude_usage` is the shortest path in;
+`resolve_after_rename` shows which cached entries a rename invalidates.
 
 ## License
 

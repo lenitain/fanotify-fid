@@ -83,6 +83,64 @@
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! # Cache correctness under renames
+//!
+//! A hit is what the store knows, not what the filesystem currently says.  The
+//! guarantee this module exists for — one handle, one answer — is consistency
+//! **within a store**: the answer stays the one that was learned until
+//! something drops it.  A rename changes the path and not the handle (within one
+//! filesystem), so it is the event that makes a consistent store stale, and a
+//! hit cannot announce that the answer moved.
+//!
+//! What has to be invalidated depends on what moved:
+//!
+//! * **A file** — the moved entry is the only path that changed.  Forget its
+//!   handle, or remember the new path once
+//!   [`resolve_rename_target`](PathResolver::resolve_rename_target) has found
+//!   it.  A file has no descendants, so one entry is the whole invalidation.
+//! * **A directory** — the moved directory *and every cached path below it*
+//!   changed.  The store is flat and keyed by handle, so it cannot find "the
+//!   entries under this path": [`PathStore`] has no iteration, [`PathMemo`]
+//!   forgets one handle, and a caller-supplied store may be an LRU, a TTL map or
+//!   a persisted log with no enumeration at all.  Invalidate coarsely: with one
+//!   filesystem watched, [`HandleCache::clear`]; with several,
+//!   [`HandleCache::forget_filesystem`].  Descendants are on the same filesystem
+//!   (a cross-filesystem move is a copy and an unlink, not a rename), so that
+//!   level is the precise-enough granularity.  A TTL or bounded store is the
+//!   other valid answer: stale for a window, bounded in memory.
+//!
+//! Forgetting only the moved handle is not a partial fix when descendants are
+//! cached; it is a new inconsistency.  The moved directory then answers its new
+//! path while its cached descendants still answer old ones, and the store's
+//! answers contradict each other about where the same subtree is.  Either
+//! invalidate the level or keep the old answers on purpose, as a stated
+//! staleness policy.
+//!
+//! # What the rename event does and does not carry
+//!
+//! [`resolve_event`](PathResolver::resolve_event) tries the **source** side of a
+//! rename first — the kernel reports parents, not the object — and when that
+//! side answers, the path it lands on the event is the **old** path.  The
+//! target is a different parent, and
+//! [`resolve_rename_target`](PathResolver::resolve_rename_target) is the call
+//! that spends for it.  Neither writes to the store — both take `&self` — so a
+//! caller that wants the moved handle learned has to call
+//! [`PathMemo::remember`] itself, after deciding what the rename means for the
+//! store.
+//!
+//! The event names the parents, not the moved object.  With
+//! [`FAN_REPORT_TARGET_FID`](crate::consts::FAN_REPORT_TARGET_FID) the kernel
+//! adds the moved object's own handle, which is exactly what makes forgetting
+//! that one handle possible; without it `self_handle` is `None`, and a caller
+//! that needs the handle has to ask for it on the target path
+//! ([`name_to_handle_at`](crate::handle::name_to_handle_at)) — or choose the
+//! coarse invalidation.  [`FAN_ONDIR`](crate::consts::FAN_ONDIR) in the mask is
+//! what says the moved object is a directory.
+//!
+//! `examples/resolve_after_rename.rs` shows both policies without a group or a
+//! privileged call, and [`PathMemo::forget`] documents the one-handle operation
+//! this section is about.
 
 use std::ffi::OsStr;
 use std::io;
@@ -293,13 +351,14 @@ impl<'a, C: PathStore + ?Sized> PathResolver<'a, C> {
     /// * the **source side** of a `FAN_RENAME` event, which is a parent handle
     ///   and the entry's old name.  The kernel names a rename's parents and
     ///   never the object itself, so this side is the one this call can speak
-    ///   for;
+    ///   for; the path it sets is the **old** path, before the move;
     /// * the object's own handle, from a `FID`/`DFID` record.
     ///
     /// A rename's **target** side is
     /// [`resolve_rename_target`](Self::resolve_rename_target): it names a
     /// different parent, and resolving it is the caller's call because it costs
-    /// a syscall for an answer the event itself does not carry.
+    /// a syscall for an answer the event itself does not carry.  See the
+    /// [module notes on renames](self) before deciding what to do with it.
     ///
     /// Returns what it did — [`EventResolution`], not an errno — so that
     /// "nothing to resolve" and "the answer was unavailable" stay apart.  Ask
@@ -412,6 +471,19 @@ impl<'a, C: PathStore + ?Sized> PathResolver<'a, C> {
     ///
     /// The answer is owned, and it is worth taking: a rename target whose parent
     /// the store already knows costs no syscall and no store copy.
+    ///
+    /// # It reads; it does not teach
+    ///
+    /// There is no [`PathMemo`] argument and no write: the returned path is the
+    /// caller's to [`remember`](PathMemo::remember), use, or drop.  Remembering
+    /// it updates **one** handle.  When the moved object is a directory, every
+    /// cached descendant still names its old path, and a store that mixes the
+    /// two answers contradicts itself.  See the [module notes on
+    /// renames](self) before deciding what to record.
+    ///
+    /// The event does not necessarily carry the moved object's handle either:
+    /// `FAN_RENAME` names its two parents unless the group was created with
+    /// [`FAN_REPORT_TARGET_FID`](crate::consts::FAN_REPORT_TARGET_FID).
     pub fn resolve_rename_target(&self, event: &FidEvent<'_>) -> Option<io::Result<PathBuf>> {
         let (Some(fsid), Some(side)) = (event.fsid(), event.rename_target()) else {
             return None;

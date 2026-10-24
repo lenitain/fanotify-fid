@@ -203,6 +203,17 @@ const _: () = assert!(
 /// answer is what keeps two events about one handle from contradicting each
 /// other.
 ///
+/// # A hit is knowledge, not the current filesystem
+///
+/// An entry is the answer learned at the time, and it remains the answer until
+/// [`PathMemo::forget`] drops it or a policy expires it.  A rename changes the
+/// path without changing the handle (within one filesystem), so it is the event
+/// that makes a store stale; a **directory** rename makes every cached
+/// descendant stale too, and a flat store cannot enumerate them.  This trait has
+/// no operation for invalidating a subtree, and a caller-supplied store may not
+/// be enumerable at all — the [notes on renames](crate::resolve) describe the
+/// granularities a caller can choose.
+///
 /// # The key is the pair
 ///
 /// The key is the **pair** of fsid and handle, not the handle alone: handle
@@ -292,7 +303,9 @@ pub trait PathMemo: PathStore {
     /// Called with what the filesystem reported, including any `" (deleted)"`
     /// marker.  While the entry is there, later lookups of the same handle
     /// return what was recorded, so that every reader of one handle sees one
-    /// answer; [`forget`](Self::forget) is how a caller replaces it.
+    /// answer; [`forget`](Self::forget) is how a caller replaces it.  Recording
+    /// the new path of a moved **directory** updates one handle; every cached
+    /// descendant keeps its old path, and the store then contradicts itself.
     ///
     /// Borrowed rather than owned so that a store which cannot take ownership —
     /// a persisted log, a shared structure, anything that has to copy anyway —
@@ -307,6 +320,17 @@ pub trait PathMemo: PathStore {
     /// was learned.  Forgetting before the next resolution makes the resolver
     /// spend the syscall, which is what a caller that has just seen a rename
     /// event wants.
+    ///
+    /// # Renames do not cascade
+    ///
+    /// This forgets exactly one handle.  When the renamed object is a
+    /// directory, every cached path below it belongs to a different handle and
+    /// stays, and a flat store cannot find those entries.  Drop the level
+    /// instead — [`HandleCache::clear`] for one filesystem,
+    /// [`HandleCache::forget_filesystem`] for several — or let a TTL/bounded
+    /// store expire it.  The [notes on renames](crate::resolve) explain why
+    /// forgetting only the moved handle can leave the store contradicting
+    /// itself.
     fn forget(&self, fsid: Fsid, handle: &[u8]);
 }
 
@@ -421,11 +445,21 @@ impl HandleCache {
     ///
     /// What a caller does after unmounting: the level goes away whole, which
     /// takes its handles' allocations with it.
+    ///
+    /// Also the safe invalidation after a **directory rename** when several
+    /// filesystems are watched: the moved directory and every cached descendant
+    /// are on one filesystem, so dropping that level is enough, and the other
+    /// levels keep what they know.  See the [notes on renames](crate::resolve).
     pub fn forget_filesystem(&self, fsid: Fsid) {
         self.write().remove(&fsid);
     }
 
     /// Drop everything, keeping the outer level's allocation for reuse.
+    ///
+    /// The coarse invalidation a directory rename calls for when this store
+    /// watches one filesystem; [`forget_filesystem`](Self::forget_filesystem) is
+    /// the selective form for several.  See the [notes on
+    /// renames](crate::resolve).
     pub fn clear(&self) {
         self.write().clear();
     }

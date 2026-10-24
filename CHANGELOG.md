@@ -7,12 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `examples/resolve_after_rename.rs`: the two handle-cache invalidation policies
+  after a rename — drop the filesystem's level when a directory moved, forget
+  the moved handle when a file did — plus the `FAN_REPORT_TARGET_FID` caveat.
+  It runs without a fanotify group or a privileged call.
+
 ### Changed
 
 - **Breaking:** the default read forms now return
   `FanotifyError::MalformedStream(EventStop)` instead of a partial batch when a
   stream stops before `EventStop::End`; `UnknownEventVersion` and the
   `*_reported` forms are unchanged.
+- The `PathStore` / `PathMemo` / `HandleCache` and rename-resolution docs now
+  state that a cache hit is knowledge rather than current truth, that a
+  directory rename invalidates every cached descendant, and that resolving a
+  rename target records nothing.
 
 ### Fixed
 
