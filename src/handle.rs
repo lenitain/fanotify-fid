@@ -89,6 +89,60 @@ pub const FILE_HANDLE_HEADER_SIZE: usize = 8;
 /// [`MAX_HANDLE_SZ`] bytes of payload.
 pub const MAX_FILE_HANDLE_SIZE: usize = FILE_HANDLE_HEADER_SIZE + MAX_HANDLE_SZ;
 
+/// Stack storage for a `struct file_handle`, aligned for the type the kernel
+/// reads through the pointer.
+///
+/// A `Vec<u8>` asks the allocator for **one-byte** alignment, so its buffer is
+/// not a valid backing store for a `struct file_handle`, which requires four:
+/// handing the kernel a pointer that does not satisfy the alignment of the type
+/// it points at is undefined behaviour, whether or not the address happens to
+/// come back aligned from today's `malloc`.  `align(8)` is stronger than the
+/// structure needs, and every value of this type — stack slot, array element,
+/// field — carries it; the buffer is the first field of a `repr(C)` struct, so
+/// the struct's alignment is the buffer's.
+///
+/// At [`MAX_FILE_HANDLE_SIZE`] bytes this is cheap enough to keep on the stack,
+/// which is what lets `name_to_handle_at` allocate only on success and
+/// `open_by_handle_at` copy a caller's unaligned bytes into aligned storage.
+#[repr(C, align(8))]
+struct HandleBuf([u8; MAX_FILE_HANDLE_SIZE]);
+
+impl HandleBuf {
+    /// A zeroed buffer, with no capacity advertised in its header yet.
+    fn zeroed() -> Self {
+        Self([0; MAX_FILE_HANDLE_SIZE])
+    }
+
+    /// A buffer holding a copy of `handle`, at most [`MAX_FILE_HANDLE_SIZE`]
+    /// bytes of it.
+    ///
+    /// The copy is what buys the alignment: the bytes may come from anywhere,
+    /// in particular from a slice of an event buffer that has no alignment
+    /// guarantee of its own.
+    ///
+    /// # Panics
+    ///
+    /// If `handle` is longer than [`MAX_FILE_HANDLE_SIZE`].
+    fn copy_of(handle: &[u8]) -> Self {
+        assert!(handle.len() <= MAX_FILE_HANDLE_SIZE);
+        let mut buf = Self::zeroed();
+        buf.0[..handle.len()].copy_from_slice(handle);
+        buf
+    }
+
+    /// The pointer to hand to `libc`, as the `struct file_handle` the kernel
+    /// reads.
+    fn as_file_handle_ptr(&mut self) -> *mut libc::file_handle {
+        self.0.as_mut_ptr().cast()
+    }
+}
+
+// The property both pointer casts rely on, checked where it cannot be skipped.
+const _: () = assert!(
+    std::mem::align_of::<HandleBuf>() >= std::mem::align_of::<libc::file_handle>(),
+    "HandleBuf must be at least as aligned as struct file_handle"
+);
+
 /// What a caller already knows about handles, kept across calls.
 ///
 /// A handle costs a privileged `open_by_handle_at` plus a `readlink` to become a
@@ -567,24 +621,20 @@ fn name_to_handle_at_flags(
 ) -> io::Result<FileHandle> {
     // Advertise the largest capacity the kernel accepts, so a filesystem whose
     // handle does not fit is refusing the request rather than being asked twice.
-    let mut buf = vec![0u8; MAX_FILE_HANDLE_SIZE];
+    let mut buf = HandleBuf::zeroed();
     let mut mount_id: libc::c_int = 0;
     // `struct file_handle { u32 handle_bytes; i32 handle_type; u8 f_handle[]; }`
     // — on the way in, `handle_bytes` is the *capacity* of `f_handle`.
-    buf[0..4].copy_from_slice(&(MAX_HANDLE_SZ as u32).to_ne_bytes());
+    buf.0[0..4].copy_from_slice(&(MAX_HANDLE_SZ as u32).to_ne_bytes());
 
     // SAFETY: `path` is a NUL-terminated string owned by the caller (or an
-    // empty one under `AT_EMPTY_PATH`, where the kernel does not read it), and
-    // `buf` is at least as large as the capacity its first four bytes
-    // advertise, which is what the kernel writes the handle into.
+    // empty one under `AT_EMPTY_PATH`, where the kernel does not read it); the
+    // `HandleBuf` is at least as large as the capacity its first four bytes
+    // advertise, which is what the kernel writes the handle into; and its
+    // `align(8)` satisfies the four-byte alignment `struct file_handle`
+    // requires, so the pointer is valid for the type it is cast to.
     let ret = unsafe {
-        libc::name_to_handle_at(
-            dir_fd,
-            path,
-            buf.as_mut_ptr() as *mut libc::file_handle,
-            &mut mount_id,
-            flags,
-        )
+        libc::name_to_handle_at(dir_fd, path, buf.as_file_handle_ptr(), &mut mount_id, flags)
     };
     if ret != 0 {
         return Err(io::Error::from_raw_os_error(errno()));
@@ -593,9 +643,9 @@ fn name_to_handle_at_flags(
     // On success the kernel writes back the *used* length.  Clamp it to the
     // capacity offered so a bogus reply cannot produce a longer slice than the
     // buffer holds.
-    let used = u32::from_ne_bytes(buf[0..4].try_into().unwrap()) as usize;
-    buf.truncate(FILE_HANDLE_HEADER_SIZE + used.min(MAX_HANDLE_SZ));
-    Ok(buf)
+    let used = u32::from_ne_bytes(buf.0[0..4].try_into().unwrap()) as usize;
+    let len = FILE_HANDLE_HEADER_SIZE + used.min(MAX_HANDLE_SZ);
+    Ok(buf.0[..len].to_vec())
 }
 
 /// Open a file from its handle, against a mount descriptor on its filesystem.
@@ -628,14 +678,24 @@ pub fn open_by_handle_at<Fd: AsFd>(mount_fd: Fd, handle: &[u8]) -> io::Result<Ow
         ));
     }
 
-    // SAFETY: `handle` is a byte slice of at least the header size and at most
-    // the maximum the kernel accepts, which is exactly what the kernel reads
-    // through the `*mut file_handle`; `mount_fd` is borrowed for the call.
-    // The kernel does not write through the pointer despite the non-const type.
+    // The caller's bytes carry no alignment guarantee — a handle parsed out of
+    // an event is a slice of an event buffer, and a `FileHandle` is a `Vec<u8>`
+    // — so copy them into storage that does.  At most `MAX_FILE_HANDLE_SIZE`
+    // bytes, on a path that is about to enter the kernel anyway.
+    let mut buf = HandleBuf::copy_of(handle);
+
+    // SAFETY: `mount_fd` is borrowed for the call; the pointer comes from a
+    // `HandleBuf`, whose `align(8)` satisfies the four-byte alignment
+    // `struct file_handle` requires.  The buffer is `MAX_FILE_HANDLE_SIZE`
+    // bytes and `copy_of` left it fully initialised, so whatever
+    // `handle_bytes` the copied header advertises — the kernel rejects values
+    // above `MAX_HANDLE_SZ` before reading the payload — every byte the kernel
+    // reads lies inside it.  The kernel does not write through the pointer
+    // despite the non-const type.
     let fd = unsafe {
         libc::open_by_handle_at(
             mount_fd.as_fd().as_raw_fd(),
-            handle.as_ptr() as *mut libc::file_handle,
+            buf.as_file_handle_ptr(),
             libc::O_PATH | libc::O_CLOEXEC,
         )
     };
@@ -1059,5 +1119,35 @@ impl std::ops::Index<usize> for Mounts {
 
     fn index(&self, index: usize) -> &OwnedFd {
         &self.entries[index].0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The two pointer casts in this module assume the alignment; assert it
+    /// without a syscall, so a regression fails on any target.
+    #[test]
+    fn handle_buf_is_aligned_for_a_file_handle() {
+        let mut buf = HandleBuf::zeroed();
+        assert_eq!(
+            buf.as_file_handle_ptr() as usize % std::mem::align_of::<libc::file_handle>(),
+            0
+        );
+    }
+
+    /// `open_by_handle_at` copies the caller's bytes first; the copy keeps the
+    /// bytes and inherits the alignment.
+    #[test]
+    fn copied_handle_keeps_its_bytes_and_becomes_aligned() {
+        let handle = [0xf3, 0, 0, 0, 2, 0, 0, 0, 0x41, 0x42, 0x43];
+        let mut buf = HandleBuf::copy_of(&handle);
+        assert_eq!(&buf.0[..handle.len()], &handle);
+        assert!(buf.0[handle.len()..].iter().all(|&byte| byte == 0));
+        assert_eq!(
+            buf.as_file_handle_ptr() as usize % std::mem::align_of::<libc::file_handle>(),
+            0
+        );
     }
 }

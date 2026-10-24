@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- `name_to_handle_at` / `open_by_handle_at` no longer hand the kernel a
+  `Vec<u8>`-backed `struct file_handle`: one-byte alignment cannot satisfy the
+  structure's four-byte requirement (UB). Both use an internal 8-aligned
+  buffer; the public API and the bytes returned are unchanged.
+
 ## [0.8.0] - 2026-09-17
 
 0.8.0 is a rewrite rather than a series of additions: the parser became
