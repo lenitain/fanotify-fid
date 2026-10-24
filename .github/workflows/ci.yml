@@ -58,3 +58,40 @@ jobs:
       # Doctests, including README.md (included through src/lib.rs).  These are
       # what force the documented examples to keep compiling against the API.
       - run: cargo test --doc
+
+  miri:
+    name: Miri (lib tests)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          # `rust-src` is what `cargo miri setup` compiles the sysroot from;
+          # without it the job fails before running a single test.
+          components: miri, rust-src
+      - uses: Swatinem/rust-cache@v2
+      # `--lib`, not `--all-targets`: every test that creates a real fanotify
+      # group lives in `tests/`, and miri cannot execute those syscalls.  What
+      # remains is the byte parser, which is where `read_unaligned` lives — the
+      # unsafe operation this job exists to check.
+      - run: cargo miri test --lib
+        env:
+          # A few lib tests ask the kernel for a real descriptor by opening
+          # /dev/null; isolation refuses that before the parser runs.  Turning
+          # it off does not weaken UB checking, and strict provenance makes the
+          # pointer checks stronger than miri's default.
+          MIRIFLAGS: -Zmiri-disable-isolation -Zmiri-strict-provenance
+
+  check-32-bit:
+    name: Check (i686)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: i686-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@v2
+      # A compile check, not a test run: it asserts the crate still builds
+      # where `usize` is 32 bits.  Running the suite needs a 32-bit libc and a
+      # multilib link step, which is a separate, larger dependency.
+      - run: cargo check --target i686-unknown-linux-gnu --all-targets

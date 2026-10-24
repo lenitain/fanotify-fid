@@ -364,7 +364,12 @@ fn filesystem_type(path: &Path) -> i64 {
     // SAFETY: as above.
     let ret = unsafe { libc::statfs(c_path.as_ptr(), &mut st) };
     assert_eq!(ret, 0, "statfs({path:?}) failed");
-    st.f_type
+    // `f_type` is `i64` on 64-bit glibc but `i32` on i686; the conversion is a
+    // no-op on one target and a widening on the other, so clippy's per-target
+    // "useless" verdict is exactly what must be overridden here.
+    #[allow(clippy::useless_conversion)]
+    let f_type = i64::from(st.f_type);
+    f_type
 }
 
 /// `btrfs`'s `BTRFS_SUPER_MAGIC`.

@@ -28,7 +28,13 @@ fn descriptor_is_still_the_same_object(raw: i32) -> bool {
     match std::fs::metadata(&link) {
         Ok(meta) => {
             use std::os::unix::fs::MetadataExt;
-            meta.ino() == before.st_ino && meta.dev() == before.st_dev
+            // `st_ino` is 64-bit on x86_64 but 32-bit on i686; `ino()` is u64
+            // on both, so widen rather than let the target pick the comparison.
+            // Clippy only sees one target at a time and calls the 64-bit form
+            // useless, which it is there and is not on i686.
+            #[allow(clippy::useless_conversion)]
+            let same_object = meta.ino() == u64::from(before.st_ino) && meta.dev() == before.st_dev;
+            same_object
         }
         Err(_) => false,
     }

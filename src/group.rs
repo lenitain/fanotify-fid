@@ -1133,3 +1133,106 @@ impl<'fan> FdEventReader<'fan> {
         self.events.capacity()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::os::fd::FromRawFd;
+
+    use crate::consts::{
+        FAN_CREATE, FAN_DELETE, FAN_EVENT_INFO_TYPE_DFID_NAME, FAN_NOFD, FANOTIFY_METADATA_VERSION,
+    };
+    use crate::fid::{INFO_HEADER_SIZE, METADATA_SIZE};
+
+    /// A pipe as the reader's source: it answers `read(2)` the way a group's
+    /// queue does, and it is the descriptor Miri shims without a kernel.
+    fn pipe() -> (std::fs::File, OwnedFd) {
+        let mut fds = [0i32; 2];
+        // SAFETY: `pipe2` writes the two descriptors into the array given.
+        let ret = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
+        assert_eq!(ret, 0, "pipe2 failed");
+        // SAFETY: `pipe2` succeeded, so both numbers are descriptors this
+        // process owns and no other value refers to.
+        unsafe {
+            (
+                std::fs::File::from_raw_fd(fds[1]),
+                OwnedFd::from_raw_fd(fds[0]),
+            )
+        }
+    }
+
+    /// One well-formed `DFID_NAME` event.  The name is the point: it makes the
+    /// parsed event borrow the read buffer, so a real borrow outlives `read`.
+    fn dfid_name_event(mask: u64, name: &[u8]) -> Vec<u8> {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&7i32.to_ne_bytes());
+        payload.extend_from_slice(&42i32.to_ne_bytes());
+        payload.extend_from_slice(&4u32.to_ne_bytes());
+        payload.extend_from_slice(&1i32.to_ne_bytes());
+        payload.extend_from_slice(&[1, 2, 3, 4]);
+        payload.extend_from_slice(name);
+        payload.push(0);
+        while !(INFO_HEADER_SIZE + payload.len()).is_multiple_of(8) {
+            payload.push(0);
+        }
+
+        let record_len = INFO_HEADER_SIZE + payload.len();
+        let event_len = METADATA_SIZE + record_len;
+        let mut out = Vec::with_capacity(event_len);
+        out.extend_from_slice(&(event_len as u32).to_ne_bytes());
+        out.push(FANOTIFY_METADATA_VERSION);
+        out.push(0);
+        out.extend_from_slice(&(METADATA_SIZE as u16).to_ne_bytes());
+        out.extend_from_slice(&mask.to_ne_bytes());
+        out.extend_from_slice(&FAN_NOFD.to_ne_bytes());
+        out.extend_from_slice(&1i32.to_ne_bytes());
+        out.push(FAN_EVENT_INFO_TYPE_DFID_NAME);
+        out.push(0);
+        out.extend_from_slice(&(record_len as u16).to_ne_bytes());
+        out.extend_from_slice(&payload);
+        out
+    }
+
+    /// The test this file exists for under Miri: `EventReader::read` erases the
+    /// buffer's lifetime to `'static` for the parse, then narrows it back to the
+    /// caller's borrow.  A pipe lets that path run without a fanotify group.
+    #[test]
+    fn a_reader_hands_out_events_borrowing_the_buffer_it_just_read() {
+        let (mut writer, read_end) = pipe();
+        // Only `read(2)` is made through this value, and a pipe answers it
+        // exactly as a group queue does.  The private field is reachable because
+        // this is the module that owns it; `from_fd`'s contract says "must be a
+        // fanotify group", which a pipe is not, and no method that relies on
+        // that contract is called here.
+        let group = Fanotify { fd: read_end };
+        let mut reader = EventReader::new(&group, 4096);
+
+        writer
+            .write_all(&dfid_name_event(FAN_CREATE, b"hello"))
+            .expect("write the first event");
+
+        {
+            let events = reader.read().expect("read the first event");
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].mask(), FAN_CREATE);
+            assert_eq!(events[0].fsid(), Some((7, 42)));
+            assert_eq!(events[0].dfid_name_raw(), b"hello");
+            assert_eq!(events[0].dfid_name_str(), Some("hello"));
+        }
+
+        // A second read overwrites the bytes the first batch borrowed.  The
+        // borrow checker is what makes that reachable only after the first
+        // batch's borrow ended; the erasure inside `read_reported` must not have
+        // lengthened it.
+        writer
+            .write_all(&dfid_name_event(FAN_DELETE, b"world"))
+            .expect("write the second event");
+
+        let events = reader.read().expect("read the second event");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].mask(), FAN_DELETE);
+        assert_eq!(events[0].dfid_name_raw(), b"world");
+        assert_eq!(events[0].dfid_name_str(), Some("world"));
+    }
+}
