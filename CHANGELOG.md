@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `Mounts::add_unfiltered`: register a descriptor that is tried for any event
+  fsid. `btrfs` reports one fsid per subvolume, so the filter can skip the only
+  descriptor that could answer (as `EXDEV`); this says "try it anyway", giving up
+  the guarantee that a handle's bytes are only opened against the filesystem they
+  came from. `add` remains the default.
 - `examples/resolve_after_rename.rs`: the two handle-cache invalidation policies
   after a rename — drop the filesystem's level when a directory moved, forget
   the moved handle when a file did — plus the `FAN_REPORT_TARGET_FID` caveat.

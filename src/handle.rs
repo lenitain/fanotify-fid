@@ -850,8 +850,9 @@ pub fn resolve_file_handle(
 ///
 /// The fsid is what makes the filter sound: `open_by_handle_at` on a descriptor
 /// from another filesystem can open the same bytes as a *different, existing*
-/// file, and nothing in the answer says so.  `None` is "not known", which is not
-/// the same as "does not match" — an unknown fsid on either side matches, and
+/// file, and nothing in the answer says so.  `None` is "no fsid claim" — not
+/// learned, or not asked for ([`Mounts::add_unfiltered`]) — which is not the same
+/// as "does not match": an unknown fsid on either side matches, and
 /// [`resolve_file_handle_in`] states the rule.
 ///
 /// The fields are public so a caller can assemble candidates a [`Mounts`] did not
@@ -874,7 +875,8 @@ pub struct Candidate<'a> {
 /// and refusing to try would turn a descriptor whose filesystem could not be
 /// queried into a resolution that never happened.  This is the rule
 /// [`Mounts`] pre-filters by, so the selection it hands over is exactly the
-/// selection this tries.
+/// selection this tries — and it is also the rule a deliberately unfiltered
+/// descriptor relies on ([`Mounts::add_unfiltered`]).
 ///
 /// # Zero is not an unimplemented fsid
 ///
@@ -921,6 +923,12 @@ fn wanted_filesystem(known: Option<Fsid>, wanted: Option<Fsid>) -> bool {
 /// `EXDEV` is about the selection rather than the handle: it says the caller
 /// registered no descriptor that could answer, which is why it is not folded
 /// into the last attempt's errno.
+///
+/// One filesystem can make that answer wrong: `btrfs` reports a different fsid
+/// per subvolume, so a descriptor added from one subvolume is filtered out for an
+/// event from another and the selection looks empty.  The descriptor was never
+/// tried yet it is the caller's; [`Mounts::add_unfiltered`] is how a caller says
+/// so.
 ///
 /// # The path is best-effort
 ///
@@ -1023,9 +1031,28 @@ fn c_path(path: &Path) -> io::Result<CString> {
 /// assert_eq!(mounts.len(), 1);
 /// # Ok::<(), std::io::Error>(())
 /// ```
+///
+/// # When the two fsids cannot be compared (btrfs)
+///
+/// The filter compares two `statfs` answers: the event's, and the one learned
+/// from the descriptor.  On `btrfs` those answers are **per subvolume**, so one
+/// filesystem reports several ids — a handle from `/home` and a descriptor added
+/// from `/` carry different fsids although both are on the same `btrfs`.  The
+/// descriptor is then filtered out, and [`resolve_file_handle_in`] answers `EXDEV`
+/// — the error it documents for "nothing was tried" — while the one descriptor
+/// that could answer sits unused.
+///
+/// [`add_unfiltered`](Self::add_unfiltered) records no fsid for a descriptor, so
+/// the rule "an unknown fsid matches" (see [`Candidate`]) lets it be tried for
+/// every event.  That is the escape hatch for this case, and for a caller who
+/// knows a descriptor is the only candidate.  It is per descriptor, and never the
+/// default: it gives up the guarantee that a handle's bytes are only opened
+/// against the filesystem they came from.
 #[derive(Debug, Default)]
 pub struct Mounts {
-    /// Each descriptor with the fsid learned for it, in one vector.
+    /// Each descriptor with the fsid learned for it — or `None` when it carries
+    /// no fsid claim at all ([`add_unfiltered`](Mounts::add_unfiltered), or a
+    /// probe that failed) — in one vector.
     ///
     /// Paired rather than zipped from two vectors because resolution asks
     /// "which of these may answer for this fsid" once per cache miss, and one
@@ -1043,7 +1070,8 @@ impl Mounts {
     /// Add a descriptor, learning its fsid from the kernel.
     ///
     /// The fsid is recorded as unknown if `fstatfs` fails, which costs only the
-    /// pre-filter below — resolution still tries the descriptor.
+    /// pre-filter below — resolution still tries the descriptor.  That is the
+    /// same state [`add_unfiltered`](Self::add_unfiltered) asks for on purpose.
     ///
     /// # Errors
     ///
@@ -1080,13 +1108,46 @@ impl Mounts {
         Ok(self)
     }
 
+    /// Add a descriptor that will be tried for **any** event fsid.
+    ///
+    /// No fsid is recorded, and an unknown fsid matches every wanted one (see
+    /// [`Candidate`]), so the pre-filter never skips this descriptor.  That is
+    /// what a caller wants when the kernel's ids cannot be compared: `btrfs`
+    /// reports a per-subvolume fsid, so a descriptor added from one subvolume is
+    /// filtered out for an event from another, and the resolution would answer
+    /// `EXDEV` without trying the descriptor that could have answered.  The type
+    /// docs describe that case; this method is how a caller states it.
+    ///
+    /// It is also the form for a descriptor the caller knows is the only
+    /// candidate, where the filter can only get in the way.
+    ///
+    /// # What it gives up
+    ///
+    /// The filter exists because a handle carries no filesystem identity: opened
+    /// against the wrong filesystem the same bytes can name a **different,
+    /// existing** file, and nothing in the answer says so.  An unfiltered
+    /// descriptor is tried for every fsid, so that protection is gone for it.
+    /// Prefer [`add`](Self::add); when the event's fsid is known, prefer
+    /// [`add_with_fsid`](Self::add_with_fsid) with that value — it is exact
+    /// without being blind.
+    ///
+    /// # Errors
+    ///
+    /// As [`add`](Self::add): the descriptor is duplicated.
+    pub fn add_unfiltered<Fd: AsFd>(&mut self, fd: Fd) -> io::Result<&mut Self> {
+        self.entries.push((fd.as_fd().try_clone_to_owned()?, None));
+        Ok(self)
+    }
+
     /// The descriptors on this filesystem, in the order they were added.
     ///
     /// A descriptor whose fsid could not be learned is included: its filesystem
     /// cannot be shown to differ, and skipping it would refuse a resolution this
-    /// crate has no evidence is wrong.  An empty result therefore means "none
-    /// known to match", not "none can match" — the caller decides what to do
-    /// with that.
+    /// crate has no evidence is wrong.  A descriptor added with
+    /// [`add_unfiltered`](Self::add_unfiltered) is included too: it carries no
+    /// fsid to compare, so it lands in every selection.  An empty result therefore
+    /// means "none known to match", not "none can match" — the caller decides what
+    /// to do with that.
     pub fn on_filesystem(&self, fsid: Fsid) -> Vec<BorrowedFd<'_>> {
         // Filtered here rather than through `matching`: that returns borrowed
         // descriptors tied to a temporary `Vec`, which cannot be handed out.
@@ -1116,8 +1177,10 @@ impl Mounts {
     /// The fsid carried alongside each descriptor is what stops
     /// [`resolve_file_handle_in`] from spending an `fstatfs` per candidate: a
     /// descriptor whose fsid was learned by [`add`](Self::add) is already known
-    /// to be on the filesystem or not.  An iterator rather than a slice or a
-    /// `Vec`, so resolution walks the descriptors in place instead of copying
+    /// to be on the filesystem or not.  A descriptor added with
+    /// [`add_unfiltered`](Self::add_unfiltered) is handed over with no fsid, which
+    /// is what makes it match every wanted one.  An iterator rather than a slice
+    /// or a `Vec`, so resolution walks the descriptors in place instead of copying
     /// them somewhere first.  A caller that wants the descriptors alone has
     /// [`on_filesystem`](Self::on_filesystem) and [`iter`](Self::iter).
     pub fn candidates(&self) -> impl Iterator<Item = Candidate<'_>> + use<'_> {
@@ -1143,6 +1206,10 @@ impl Mounts {
     }
 
     /// The fsid learned for the descriptor at `index`, if it was learned.
+    ///
+    /// `None` for a descriptor added with
+    /// [`add_unfiltered`](Self::add_unfiltered), and for one whose `fstatfs`
+    /// failed: neither carries an fsid, so both match every wanted one.
     pub fn fsid_at(&self, index: usize) -> Option<Fsid> {
         self.entries.get(index).and_then(|(_, known)| *known)
     }
@@ -1159,6 +1226,42 @@ impl std::ops::Index<usize> for Mounts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The rule an unfiltered descriptor relies on, as a truth table: an unknown
+    /// fsid on either side matches, and two known ones match only when equal.
+    #[test]
+    fn an_unknown_filesystem_matches_every_wanted_one() {
+        let want = (0x1234, 0x5678);
+        let other = (0x1234, 0x5679);
+
+        assert!(wanted_filesystem(None, Some(want)));
+        assert!(wanted_filesystem(None, None));
+        assert!(wanted_filesystem(Some(want), None));
+        assert!(wanted_filesystem(Some(want), Some(want)));
+        assert!(!wanted_filesystem(Some(other), Some(want)));
+    }
+
+    /// An unfiltered descriptor stores no fsid, so it is offered to every fsid and
+    /// never selected out — without `wanted_filesystem` knowing about it.
+    #[test]
+    fn an_unfiltered_descriptor_carries_no_fsid_and_matches_every_wanted_one() {
+        let cwd = std::fs::File::open(std::env::current_dir().unwrap()).expect("open the cwd");
+        let mut mounts = Mounts::new();
+        mounts.add_unfiltered(&cwd).unwrap();
+
+        assert_eq!(mounts.len(), 1);
+        assert_eq!(mounts.fsid_at(0), None);
+
+        let mut candidates = mounts.candidates();
+        let candidate = candidates.next().expect("the entry added above");
+        assert_eq!(candidate.fsid, None);
+        assert_eq!(candidates.count(), 0, "one entry, one candidate");
+
+        // The pre-filter a caller may use directly keeps it for an fsid no probe
+        // could have produced, which is what "tried for any fsid" means.
+        assert_eq!(mounts.on_filesystem((0xdead, 1)).len(), 1);
+        assert_eq!(mounts.matching((0xdead, 1)).len(), 1);
+    }
 
     /// The two pointer casts in this module assume the alignment; assert it
     /// without a syscall, so a regression fails on any target.

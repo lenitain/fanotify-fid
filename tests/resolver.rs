@@ -330,6 +330,103 @@ fn the_pre_probed_resolution_answers_for_the_fsids_it_was_given() {
 }
 
 #[test]
+fn an_unfiltered_mount_is_tried_for_an_fsid_its_probe_never_saw() {
+    // The escape hatch, without needing `btrfs` to demonstrate it: a descriptor
+    // that carries no fsid is selected for an fsid no probe could have produced,
+    // so the resolution spends the syscall instead of answering `EXDEV`.
+    let dir = tmpdir();
+    let claimed = (0xfeed, 7);
+    let mut mounts = Mounts::new();
+    mounts
+        .add_unfiltered(mount_fd_of(dir.path()).unwrap())
+        .unwrap();
+
+    assert_eq!(mounts.fsid_at(0), None);
+    assert_eq!(mounts.on_filesystem(claimed).len(), 1);
+
+    let attempted =
+        resolve_file_handle_in(mounts.candidates(), Some(claimed), &[0u8; 12]).unwrap_err();
+    assert_ne!(
+        attempted.raw_os_error(),
+        Some(libc::EXDEV),
+        "an unfiltered descriptor must be tried, not skipped: {attempted:?}",
+    );
+}
+
+/// `statfs(2)`'s `f_type`, which is how the test below knows it is on `btrfs` at
+/// all — the divergence it demonstrates is a property of that filesystem, not of
+/// the crate, so another filesystem must fail the premise rather than pass.
+fn filesystem_type(path: &Path) -> i64 {
+    let c_path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+    // SAFETY: `statfs` fills a struct this test owns, from a string kept alive
+    // for the call; the return value is checked before the struct is read.
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: as above.
+    let ret = unsafe { libc::statfs(c_path.as_ptr(), &mut st) };
+    assert_eq!(ret, 0, "statfs({path:?}) failed");
+    st.f_type
+}
+
+/// `btrfs`'s `BTRFS_SUPER_MAGIC`.
+const BTRFS_SUPER_MAGIC: i64 = 0x9123_683E;
+
+#[test]
+#[ignore = "needs a btrfs host whose working directory is on a subvolume other than /"]
+fn a_subvolume_mount_is_filtered_out_until_it_is_added_unfiltered() {
+    // The case the escape hatch exists for, against the filesystem that motivated
+    // it.  `btrfs` reports one fsid per subvolume, so `/` and the working
+    // directory answer `statfs` differently although both are one `btrfs`; an
+    // event about a file here carries this subvolume's id, which a descriptor
+    // added from `/` does not match.
+    //
+    // `#[ignore]`d because no other layout can show it.  Run it explicitly with
+    // `cargo test -- --ignored`; the premise is asserted, so a host that does not
+    // have the layout fails instead of reporting a pass for work it did not do.
+    let here = std::env::current_dir().unwrap();
+    assert_eq!(
+        filesystem_type(&here),
+        BTRFS_SUPER_MAGIC,
+        "run this on btrfs: the divergence is the filesystem's",
+    );
+    assert_eq!(filesystem_type(Path::new("/")), BTRFS_SUPER_MAGIC);
+
+    let here_fsid = fanotify_fid::handle::fsid_of_path(&here).unwrap();
+    let root_fsid = fanotify_fid::handle::fsid_of_path("/").unwrap();
+    assert_ne!(
+        here_fsid, root_fsid,
+        "the working directory is in /'s subvolume; run this from another one",
+    );
+
+    let root = std::fs::File::open("/").unwrap();
+    let handle: FileHandle = vec![0u8; 12];
+
+    // `add`: the descriptor learned `/`'s fsid, the event names this subvolume's,
+    // so the filter skips the only descriptor there is — and `EXDEV` blames the
+    // caller for a descriptor that was registered and would have been tried.
+    let mut filtered = Mounts::new();
+    filtered.add(&root).unwrap();
+    assert_eq!(filtered.fsid_at(0), Some(root_fsid));
+    let refused =
+        resolve_file_handle_in(filtered.candidates(), Some(here_fsid), &handle).unwrap_err();
+    assert_eq!(
+        refused.raw_os_error(),
+        Some(libc::EXDEV),
+        "the filter is what refuses it, before any syscall: {refused:?}",
+    );
+
+    // `add_unfiltered`: the same descriptor, wanted for the same fsid, reached.
+    let mut unfiltered = Mounts::new();
+    unfiltered.add_unfiltered(&root).unwrap();
+    let attempted =
+        resolve_file_handle_in(unfiltered.candidates(), Some(here_fsid), &handle).unwrap_err();
+    assert_ne!(
+        attempted.raw_os_error(),
+        Some(libc::EXDEV),
+        "the escape hatch must reach the descriptor: {attempted:?}",
+    );
+}
+
+#[test]
 fn one_handles_bytes_on_two_filesystems_are_two_entries() {
     // Identical bytes on two filesystems really do occur — every filesystem
     // falling back to the kernel's synthetic `FILEID_INO64_GEN` encoding hands
