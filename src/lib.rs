@@ -80,7 +80,10 @@
 //!   caller's own and the batch is copied **once as bytes** (see
 //!   `examples/batch_to_worker.rs`).  Both formats have a `*_reported`
 //!   entry point whose [`ParseReport`] says whether the buffer was walked to the
-//!   end, because a truncated buffer and an empty queue must not look alike;
+//!   end, because a truncated buffer and an empty queue must not look alike; the
+//!   plain forms raise [`FanotifyError::MalformedStream`] or
+//!   [`FanotifyError::UnknownEventVersion`] instead of returning a partial
+//!   batch;
 //! * **the two ways to answer a permission event** — matched by descriptor, or
 //!   without one ([`response`]);
 //! * **the kernel's primitives, as themselves** — every anchor, mask and action

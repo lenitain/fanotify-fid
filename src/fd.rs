@@ -406,14 +406,18 @@ pub fn parse_fd_events_into(events: &mut Vec<FdEvent>, buf: &[u8]) -> ParseRepor
 /// buffer is the direct result of the `read` just above it.  Everything a
 /// caller needs is [`Fanotify::read_fd_events`](crate::Fanotify::read_fd_events),
 /// which reaches this through the same guarantee.
+///
+/// # Errors
+///
+/// As [`Fanotify::read_events`](crate::Fanotify::read_events): the kernel's
+/// errno, plus [`FanotifyError::UnknownEventVersion`] and
+/// [`FanotifyError::MalformedStream`] for a buffer that is not a complete stream.
 pub(crate) fn read_fd_events(
     fanotify_fd: &OwnedFd,
     buf: &mut Vec<u8>,
 ) -> Result<Vec<FdEvent>, FanotifyError> {
     let (events, report) = read_fd_events_reported(fanotify_fd, buf)?;
-    if let EventStop::UnknownVersion(vers) = report.stop {
-        return Err(FanotifyError::UnknownEventVersion(vers));
-    }
+    FanotifyError::check_parse_report(report)?;
     Ok(events)
 }
 

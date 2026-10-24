@@ -440,14 +440,16 @@ impl Fanotify {
     ///
     /// A buffer that is not FID events at all is refused with
     /// [`FanotifyError::UnknownEventVersion`], because a header read under the
-    /// wrong layout is a wrong answer, not a short one.  Use
-    /// [`read_events_reported`](Self::read_events_reported) when the bytes and
-    /// the version both need to be seen.
+    /// wrong layout is a wrong answer, not a short one.  A buffer that stops
+    /// before its last event ends is refused with
+    /// [`FanotifyError::MalformedStream`]: a kernel `read(2)` returns whole
+    /// events, so a partial tail is a fault in the stream rather than a short
+    /// read.  Use [`read_events_reported`](Self::read_events_reported) when the
+    /// bytes, the events before the fault, and the stop reason all need to be
+    /// seen.
     pub fn read_events<'buf>(&self, buf: &'buf mut Vec<u8>) -> Result<Vec<FidEvent<'buf>>> {
         let (events, report) = self.read_events_reported(buf)?;
-        if let EventStop::UnknownVersion(vers) = report.stop {
-            return Err(FanotifyError::UnknownEventVersion(vers));
-        }
+        FanotifyError::check_parse_report(report)?;
         Ok(events)
     }
 
@@ -460,15 +462,15 @@ impl Fanotify {
     /// stream rather than with the caller, and `bytes_left` is the tail that was
     /// not interpreted.
     ///
-    /// This is also the only read form that does not turn an unknown `vers`
-    /// into an error: it reports [`EventStop::UnknownVersion`] and returns the
-    /// events before it, so a caller recording raw bytes can keep them together
-    /// with the reason they were not parsed.
+    /// This form does not turn a parse problem into an error: it reports the
+    /// [`EventStop`] — an unknown `vers` included — and returns the events
+    /// before it, so a caller recording raw bytes can keep them together with
+    /// the reason they were not parsed.
     ///
     /// # Errors
     ///
-    /// As [`read_events`](Self::read_events) for the syscall; a parse problem
-    /// is in the report, not in the error.
+    /// The syscall's errno only; a parse problem is in the report, not in the
+    /// error.
     pub fn read_events_reported<'buf>(
         &self,
         buf: &'buf mut Vec<u8>,
@@ -527,7 +529,9 @@ impl Fanotify {
     /// # Errors
     ///
     /// As [`read_events`](Self::read_events): the kernel's errno, with `EAGAIN`
-    /// for an empty queue on a non-blocking group.
+    /// for an empty queue on a non-blocking group, plus the same two parse
+    /// errors — [`FanotifyError::UnknownEventVersion`] and
+    /// [`FanotifyError::MalformedStream`].
     pub fn read_fd_events(&self, buf: &mut Vec<u8>) -> Result<Vec<FdEvent>> {
         fd::read_fd_events(&self.fd, buf)
     }
@@ -793,31 +797,31 @@ impl<'fan> EventReader<'fan> {
     ///
     /// As [`Fanotify::read_events`]: the kernel's errno, with `EAGAIN` for an
     /// empty queue on a non-blocking group — which is not a failure, and costs
-    /// nothing here.  An unknown `vers` is [`FanotifyError::UnknownEventVersion`].
+    /// nothing here.  A parse problem is
+    /// [`FanotifyError::UnknownEventVersion`] or
+    /// [`FanotifyError::MalformedStream`].
     pub fn read(&mut self) -> Result<&mut [FidEvent<'_>]> {
         let (events, report) = self.read_reported()?;
-        if let EventStop::UnknownVersion(vers) = report.stop {
-            return Err(FanotifyError::UnknownEventVersion(vers));
-        }
+        FanotifyError::check_parse_report(report)?;
         Ok(events)
     }
 
     /// [`read`](Self::read), also reporting how far the parse got.
     ///
     /// The [`ParseReport`] is the same one [`Fanotify::read_events_reported`]
-    /// returns, including its treatment of an unknown `vers`: reported rather
-    /// than raised, so the events before it are still there.
+    /// returns, including its treatment of parse problems: reported rather than
+    /// raised, so the events before the stop are still there.
     ///
     /// # Errors
     ///
     /// The syscall's errno, and nothing else: an error here means no bytes were
     /// read, so the buffer and the events are both empty and
-    /// nothing of the previous read is still reachable.  An unknown `vers` in a
-    /// *successful* read is not an error here — it is the `EventStop` in the
+    /// nothing of the previous read is still reachable.  A parse problem in a
+    /// *successful* read is not an error here — it is the [`EventStop`] in the
     /// returned [`ParseReport`], with the events parsed before it still in the
-    /// slice.  [`read`](Self::read) is the form that raises it instead, and that
-    /// error is the one case where the bytes and the events of the last read stay
-    /// reachable.
+    /// slice.  [`read`](Self::read) is the form that raises them instead, which
+    /// is why a caller that wants the prefix and the reason together keeps using
+    /// this one.
     pub fn read_reported(&mut self) -> Result<(&mut [FidEvent<'_>], ParseReport)> {
         // Both halves of "what the last read produced" are cleared *before* the
         // read, not after it succeeds.  A failed read — the `EAGAIN` of an empty
@@ -1040,9 +1044,11 @@ impl<'fan> FdEventReader<'fan> {
     ///
     /// As [`Fanotify::read_fd_events`]: the kernel's errno, with `EAGAIN` for an
     /// empty queue on a non-blocking group — not a failure, and it costs nothing
-    /// here.
+    /// here.  A parse problem is [`FanotifyError::UnknownEventVersion`] or
+    /// [`FanotifyError::MalformedStream`].
     pub fn read(&mut self) -> Result<&[FdEvent]> {
-        let (events, _) = self.read_reported()?;
+        let (events, report) = self.read_reported()?;
+        FanotifyError::check_parse_report(report)?;
         Ok(events)
     }
 
@@ -1056,7 +1062,9 @@ impl<'fan> FdEventReader<'fan> {
     ///
     /// # Errors
     ///
-    /// As [`read`](Self::read).  An error is not a batch: it empties both
+    /// The syscall's errno, and nothing else: a parse problem is in the returned
+    /// [`ParseReport`], not in the error, and the events before it are still in
+    /// the slice.  An error is not a batch: it empties both
     /// [`raw_bytes`](Self::raw_bytes) and the event storage, so the descriptors
     /// the previous batch carried are closed here rather than left held by a
     /// reader whose last read failed.

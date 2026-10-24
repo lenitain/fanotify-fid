@@ -3,7 +3,10 @@
 use std::borrow::Cow;
 use std::fmt;
 
-/// Everything that can go wrong, with the **kernel's own errno preserved**.
+use crate::parse::{EventStop, ParseReport};
+
+/// Everything that can go wrong: a syscall failure carries the **kernel's own
+/// errno**, and a parse failure carries the evidence instead.
 ///
 /// This crate does not translate one errno into another and does not decide
 /// whether a request was legal — the kernel already did, and replacing its
@@ -18,9 +21,10 @@ use std::fmt;
 /// and return the `io::Error` those syscalls produce, described on each
 /// function.  A variant for them would be one this crate could never produce.
 ///
-/// The variant tells you which operation failed; the payload is the raw
-/// `errno`, so `matches!(e, FanotifyError::Init(libc::EPERM))` works and so does
-/// matching on `e.errno()`.
+/// The variant tells you which operation failed; a syscall variant's payload is
+/// the raw `errno`, so `matches!(e, FanotifyError::Init(libc::EPERM))` works and
+/// so does matching on `e.errno()`.  The two parse variants are not syscall
+/// failures and answer `None` from `errno()`.
 ///
 /// Marked `#[non_exhaustive]` because the set of operations grows with the
 /// kernel surface: a new syscall, or a new way to read the event stream, is an
@@ -45,6 +49,18 @@ pub enum FanotifyError {
     /// realistic causes are a descriptor that is not a fanotify group, or a
     /// kernel that changed the format.
     UnknownEventVersion(u8),
+    /// A read returned bytes that are not a complete fanotify event stream.
+    ///
+    /// A `read(2)` on a fanotify group returns whole events, so a walk that
+    /// stops before the end of the buffer is a fact about the stream, not a
+    /// short read by the caller.  The payload is where the walk stopped; the
+    /// `*_reported` forms return the events before that point together with the
+    /// same [`EventStop`].
+    ///
+    /// [`EventStop::UnknownVersion`] keeps its own variant: a header read under
+    /// the wrong layout is a different failure from a stream whose bytes do not
+    /// form whole events.
+    MalformedStream(EventStop),
 }
 
 impl FanotifyError {
@@ -53,7 +69,7 @@ impl FanotifyError {
     pub fn errno(&self) -> Option<i32> {
         match *self {
             Self::Init(e) | Self::Mark(e) | Self::Read(e) | Self::Write(e) => Some(e),
-            Self::UnknownEventVersion(_) => None,
+            Self::UnknownEventVersion(_) | Self::MalformedStream(_) => None,
         }
     }
 
@@ -88,6 +104,20 @@ impl FanotifyError {
     pub fn is_would_block(&self) -> bool {
         matches!(*self, Self::Read(libc::EAGAIN))
     }
+
+    /// The default read forms' verdict on one parse walk.
+    ///
+    /// [`EventStop::End`] is the only success.  A kernel `read(2)` returns whole
+    /// events, so a walk that stopped anywhere else means the stream is
+    /// malformed; [`EventStop::UnknownVersion`] keeps its dedicated variant
+    /// because the layout, not the length, is what cannot be trusted there.
+    pub(crate) fn check_parse_report(report: ParseReport) -> Result<()> {
+        match report.stop {
+            EventStop::End => Ok(()),
+            EventStop::UnknownVersion(version) => Err(Self::UnknownEventVersion(version)),
+            stop => Err(Self::MalformedStream(stop)),
+        }
+    }
 }
 
 impl fmt::Display for FanotifyError {
@@ -118,6 +148,11 @@ impl fmt::Display for FanotifyError {
                 "buffer is not a fanotify event: metadata.vers = {vers}, expected {}.  \
                  This usually means the descriptor is not a fanotify group",
                 crate::consts::FANOTIFY_METADATA_VERSION
+            ),
+            Self::MalformedStream(stop) => write!(
+                f,
+                "fanotify event stream ended before its last event ({stop:?}); a kernel read \
+                 returns whole events, so this means the stream is malformed"
             ),
         }
     }
@@ -230,5 +265,53 @@ fn describe_write(code: i32) -> Cow<'static, str> {
         _ => Cow::Owned(format!(
             "Unknown errno {code}.  See fanotify_write(2) for the full list."
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn report(stop: EventStop) -> ParseReport {
+        ParseReport {
+            bytes_consumed: 0,
+            bytes_left: 0,
+            stop,
+        }
+    }
+
+    #[test]
+    fn a_complete_walk_is_the_only_one_the_default_read_forms_accept() {
+        assert!(FanotifyError::check_parse_report(report(EventStop::End)).is_ok());
+
+        for stop in [
+            EventStop::ShortHeader,
+            EventStop::BadEventLen(500),
+            EventStop::BadMetadataLen,
+        ] {
+            let err = FanotifyError::check_parse_report(report(stop))
+                .expect_err("a non-End walk must not read as a complete batch");
+            match &err {
+                FanotifyError::MalformedStream(inner) => assert_eq!(*inner, stop),
+                other => panic!("expected MalformedStream({stop:?}), got {other:?}"),
+            }
+            assert_eq!(
+                err.errno(),
+                None,
+                "a parse failure is not a syscall failure"
+            );
+            assert!(
+                err.to_string().contains("event stream"),
+                "the message must name the stream: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unknown_version_keeps_its_own_variant() {
+        let err = FanotifyError::check_parse_report(report(EventStop::UnknownVersion(9)))
+            .expect_err("an unknown version is not a complete batch");
+        assert_eq!(err.errno(), None);
+        assert!(matches!(err, FanotifyError::UnknownEventVersion(9)));
     }
 }

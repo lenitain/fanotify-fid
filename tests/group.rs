@@ -9,7 +9,7 @@ mod common;
 
 use common::{Capabilities, tmpdir};
 use fanotify_fid::consts::*;
-use fanotify_fid::{EventReader, Fanotify, FanotifyError, FdEventReader};
+use fanotify_fid::{EventReader, EventStop, Fanotify, FanotifyError, FdEventReader};
 
 /// Whether a descriptor number is currently open, without touching it as a fd.
 ///
@@ -382,6 +382,126 @@ fn a_buffer_that_is_not_events_is_rejected_rather_than_parsed() {
     assert!(matches!(err, FanotifyError::UnknownEventVersion(0)));
     assert_eq!(err.errno(), None, "this is not a syscall failure");
     assert!(err.to_string().contains("vers"));
+}
+
+/// A `Fanotify` over a socketpair with `bytes` already queued.
+///
+/// `from_fd`'s safety contract is "a fanotify group", and a socket is not one.
+/// This is the only way to hand the read path a stream the kernel would never
+/// produce — a real group returns whole events — and the code under test is
+/// `read(2)` plus the parser, both defined for any readable descriptor.  No
+/// fanotify operation is called on the result.
+fn group_with_bytes(bytes: &[u8]) -> Fanotify {
+    use std::io::Write;
+    use std::os::fd::OwnedFd;
+
+    let (mut writer, reader) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+    writer.write_all(bytes).expect("queue the test bytes");
+    drop(writer);
+    let fd: OwnedFd = reader.into();
+    // SAFETY: the descriptor is only read from; see the comment above.
+    unsafe { Fanotify::from_fd(fd) }
+}
+
+/// One fanotify metadata header, followed by no records.
+fn event_header(event_len: u32, vers: u8, metadata_len: u16) -> Vec<u8> {
+    let mut header = vec![0u8; fanotify_fid::fd::METADATA_SIZE];
+    header[0..4].copy_from_slice(&event_len.to_ne_bytes());
+    header[4] = vers;
+    header[6..8].copy_from_slice(&metadata_len.to_ne_bytes());
+    header
+}
+
+#[test]
+fn a_malformed_stream_is_an_error_from_read_events() {
+    let fan = group_with_bytes(&[0u8; 10]);
+    let mut buf = Vec::new();
+    let err = fan
+        .read_events(&mut buf)
+        .expect_err("ten bytes are not a whole event");
+    assert!(
+        matches!(err, FanotifyError::MalformedStream(EventStop::ShortHeader)),
+        "got {err:?}"
+    );
+    assert_eq!(
+        err.errno(),
+        None,
+        "a malformed stream is not a syscall failure"
+    );
+}
+
+#[test]
+fn a_malformed_stream_is_an_error_from_read_fd_events() {
+    let fan = group_with_bytes(&event_header(24, FANOTIFY_METADATA_VERSION, 100));
+    let mut buf = Vec::new();
+    let err = fan
+        .read_fd_events(&mut buf)
+        .expect_err("metadata_len past event_len is not a whole event");
+    assert!(
+        matches!(
+            err,
+            FanotifyError::MalformedStream(EventStop::BadMetadataLen)
+        ),
+        "got {err:?}"
+    );
+}
+
+#[test]
+fn a_malformed_stream_is_an_error_from_the_event_reader() {
+    let fan = group_with_bytes(&event_header(100, FANOTIFY_METADATA_VERSION, 24));
+    let mut reader = EventReader::new(&fan, 4096);
+    let err = reader
+        .read()
+        .expect_err("event_len past the buffer is not a whole event");
+    assert!(
+        matches!(
+            err,
+            FanotifyError::MalformedStream(EventStop::BadEventLen(100))
+        ),
+        "got {err:?}"
+    );
+}
+
+#[test]
+fn an_fd_reader_refuses_a_malformed_stream_instead_of_returning_an_empty_batch() {
+    let fan = group_with_bytes(&event_header(100, FANOTIFY_METADATA_VERSION, 24));
+    let mut reader = FdEventReader::new(&fan, 4096);
+    let err = reader
+        .read()
+        .expect_err("a short event_len must not look like an empty batch");
+    assert!(
+        matches!(
+            err,
+            FanotifyError::MalformedStream(EventStop::BadEventLen(100))
+        ),
+        "got {err:?}"
+    );
+}
+
+#[test]
+fn an_fd_reader_refuses_an_unknown_version() {
+    let fan = group_with_bytes(&event_header(24, 9, 24));
+    let mut reader = FdEventReader::new(&fan, 64);
+    let err = reader
+        .read()
+        .expect_err("a version this crate cannot read is not a batch");
+    assert!(
+        matches!(err, FanotifyError::UnknownEventVersion(9)),
+        "got {err:?}"
+    );
+}
+
+#[test]
+fn the_reported_form_still_returns_the_prefix_and_the_stop() {
+    let fan = group_with_bytes(&event_header(100, FANOTIFY_METADATA_VERSION, 24));
+    let mut buf = Vec::new();
+    let (events, report) = fan
+        .read_events_reported(&mut buf)
+        .expect("the read itself succeeded");
+    assert!(events.is_empty());
+    assert_eq!(report.stop, EventStop::BadEventLen(100));
+    assert_eq!(report.bytes_consumed, 0);
+    assert_eq!(report.bytes_left, fanotify_fid::fd::METADATA_SIZE);
 }
 
 /// The prelude is a convenience and nothing else, so what it must do is make the

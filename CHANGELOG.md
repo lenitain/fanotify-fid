@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** the default read forms now return
+  `FanotifyError::MalformedStream(EventStop)` instead of a partial batch when a
+  stream stops before `EventStop::End`; `UnknownEventVersion` and the
+  `*_reported` forms are unchanged.
+
 ### Fixed
 
 - `name_to_handle_at` / `open_by_handle_at` no longer hand the kernel a
