@@ -5,7 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.9.0] - 2026-10-24
+
+0.9.0 hardens the boundaries of the 0.8.0 shape without changing it. The default
+read forms now refuse a batch that stops before `EventStop::End` instead of
+returning its parsed prefix as if it were the whole read — the release's one
+breaking change — while `Mounts::add_unfiltered` gives filesystems whose fsid
+cannot be compared (`btrfs` reports one per subvolume) an escape hatch from the
+fsid filter. The two file-handle syscalls no longer hand the kernel an
+under-aligned buffer, and CI now runs the byte parser under miri and checks the
+crate on a 32-bit target.
 
 ### Added
 

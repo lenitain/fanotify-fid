@@ -45,7 +45,7 @@ fixed-stride reader parses garbage. This crate reads all three, byte for byte.
 
 ```toml
 [dependencies]
-fanotify-fid = "0.8"
+fanotify-fid = "0.9"
 ```
 
 Rust 1.88 or newer, one dependency (`libc`). A FID group needs no privilege;

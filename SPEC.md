@@ -1,12 +1,12 @@
 # fanotify-fid — specification
 
-Complete reference for `fanotify-fid` 0.8.0: installation, the data model, the behavioral contract, privileges, kernel feature floors, design refusals, and a map of the public API. The crate parses Linux fanotify events and manipulates file handles, handing out what the kernel reports and deciding as little as possible. `rustdoc` is the authority for details; this file states the contracts.
+Complete reference for `fanotify-fid` 0.9.0: installation, the data model, the behavioral contract, privileges, kernel feature floors, design refusals, and a map of the public API. The crate parses Linux fanotify events and manipulates file handles, handing out what the kernel reports and deciding as little as possible. `rustdoc` is the authority for details; this file states the contracts.
 
 ## 1. Installation
 
 ```toml
 [dependencies]
-fanotify-fid = "0.8"
+fanotify-fid = "0.9"
 ```
 
 * **Linux only.** On any other target the crate fails to compile with `fanotify-fid only supports Linux` (`compile_error!` in `src/lib.rs`); there is no non-Linux stub.
