@@ -28,11 +28,17 @@ cargo run --example prelude_usage     # the shortest path: one import
 ```sh
 cargo test                                          # unprivileged gate
 sudo -E cargo test -- --ignored --test-threads=1    # privileged gate
+FANOTIFY_FID_BTRFS_TOP=/mnt/top \
+FANOTIFY_FID_BTRFS_SUB=/mnt/sub \
+FANOTIFY_FID_BTRFS_OTHER=/mnt/other \
+  sudo -E cargo test --test btrfs -- --ignored --test-threads=1
 ```
 
 **The unprivileged gate** covers what needs no capability: both byte-level parsers and the `ParseReport` vocabulary, the property searches over arbitrary bytes and generated paths, the constants checked against the running kernel, the allocation guarantees, the reader storage rules, the error vocabulary, and the FID × NOTIF row end to end.
 
 **The privileged gate** runs the `#[ignore]`d tests: the admin-gated descriptor-identity rows in all three classes, every anchor including `FAN_MARK_MOUNT`, `FAN_MARK_FILESYSTEM` and `FAN_MARK_MNTNS`, permission events and both response forms, `open_by_handle_at` through `CAP_DAC_READ_SEARCH`, and a real mount attach event. `--test-threads=1` serialises them, because they place real marks on real filesystems and read real event queues, and serial execution keeps event attribution unambiguous.
+
+**The btrfs gate** is `tests/btrfs.rs`, run as root with a real top-level subvolume mount, a subvolume mount, and a second subvolume mount. It covers the fsid split (`add` versus `add_for`), a top-level filesystem mark resolved through a subvolume mount, skipping a wrong subvolume mount, and the file-handle path check on a hot dentry and after dropping caches. The GitHub CI job creates the btrfs image with `mkfs.btrfs`, mounts it with loop devices, and fails if any test prints `SKIPPED:`.
 
 **The `SKIPPED:` rule.** A test that finds it cannot run where it is running prints a line beginning `SKIPPED:` to standard error, naming the capability it needs, and returns; such a test still exits 0. A skip is therefore never a pass: the privileged CI job runs the ignored tests with `--nocapture`, captures the output, and fails if `SKIPPED:` appears anywhere in it.
 

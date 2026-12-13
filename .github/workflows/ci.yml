@@ -23,6 +23,75 @@ jobs:
       # parse-and-resolve pipeline without root.
       - run: cargo test --all-targets
 
+  btrfs:
+    name: Btrfs (privileged path rendering)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install btrfs-progs
+        run: sudo apt-get update && sudo apt-get install -y btrfs-progs
+      - name: Create a real btrfs topology
+        run: |
+          set -euo pipefail
+          # The runner is a VM with passwordless sudo, so a loopback btrfs is
+          # available even though the workspace itself is ext4.
+          if ! sudo modprobe btrfs; then
+            sudo apt-get install -y "linux-modules-extra-$(uname -r)"
+            sudo modprobe btrfs
+          fi
+          sudo modprobe loop || true
+          IMG="$RUNNER_TEMP/btrfs.img"
+          TOP="$RUNNER_TEMP/btrfs-top"
+          SUB="$RUNNER_TEMP/btrfs-sub"
+          OTHER="$RUNNER_TEMP/btrfs-other"
+          truncate -s 512M "$IMG"
+          mkfs.btrfs -f "$IMG"
+          mkdir -p "$TOP" "$SUB" "$OTHER"
+          sudo mount -t btrfs -o loop "$IMG" "$TOP"
+          sudo btrfs subvolume create "$TOP/sub"
+          sudo btrfs subvolume create "$TOP/other"
+          sudo mount -t btrfs -o loop,subvol=sub "$IMG" "$SUB"
+          sudo mount -t btrfs -o loop,subvol=other "$IMG" "$OTHER"
+          {
+            echo "FANOTIFY_FID_BTRFS_TOP=$TOP"
+            echo "FANOTIFY_FID_BTRFS_SUB=$SUB"
+            echo "FANOTIFY_FID_BTRFS_OTHER=$OTHER"
+          } >> "$GITHUB_ENV"
+      - name: Build the btrfs test binary
+        run: |
+          set -euo pipefail
+          cargo test --test btrfs --no-run --message-format=json > "$RUNNER_TEMP/btrfs-build.json"
+          BIN=$(jq -r 'select(.reason == "compiler-artifact" and .target.name == "btrfs" and .executable != null) | .executable' "$RUNNER_TEMP/btrfs-build.json" | tail -1)
+          test -n "$BIN"
+          realpath "$BIN" > "$RUNNER_TEMP/btrfs-bin"
+      - name: Run privileged btrfs tests
+        run: |
+          set -euo pipefail
+          BIN=$(cat "$RUNNER_TEMP/btrfs-bin")
+          set +e
+          sudo -E env \
+            FANOTIFY_FID_BTRFS_TOP="$FANOTIFY_FID_BTRFS_TOP" \
+            FANOTIFY_FID_BTRFS_SUB="$FANOTIFY_FID_BTRFS_SUB" \
+            FANOTIFY_FID_BTRFS_OTHER="$FANOTIFY_FID_BTRFS_OTHER" \
+            "$BIN" --ignored --test-threads=1 --nocapture 2>&1 | tee "$RUNNER_TEMP/btrfs.log"
+          status=${PIPESTATUS[0]}
+          set -e
+          if grep -q '^SKIPPED:' "$RUNNER_TEMP/btrfs.log"; then
+            echo "::error::the privileged btrfs tests skipped; they must run in this job"
+            exit 1
+          fi
+          exit "$status"
+      - name: Cleanup
+        if: always()
+        run: |
+          sudo umount "$RUNNER_TEMP/btrfs-sub" || true
+          sudo umount "$RUNNER_TEMP/btrfs-other" || true
+          sudo umount "$RUNNER_TEMP/btrfs-top" || true
+          rm -f "$RUNNER_TEMP/btrfs.img"
+
   fmt:
     name: Format
     runs-on: ubuntu-latest

@@ -27,6 +27,9 @@ answer of a descriptor; the crate now distinguishes them too.
   descriptor's `fstat` identity. A path that does not name the opened object is
   skipped, and a resolution that finds none is `Unidentified` instead of
   returning a wrong path. A `" (deleted)"` path is returned unverified.
+- `tests/btrfs.rs` and a privileged GitHub Actions job: the job creates a
+  loopback btrfs image, mounts the top level and two subvolumes, and runs the
+  real fsid, multi-mount and path-rendering tests as root.
 
 ### Changed
 

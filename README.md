@@ -70,8 +70,9 @@ every legal group configuration and every combination that must not exist, and
 reads the capability actually held, because the privilege check runs before the
 legality check. `tests/allocation.rs` counts allocations to hold the API to its
 zero-copy claims. `tests/properties.rs` asserts the invariants no example can
-show. `fuzz/` has three targets for malformed input. The 32 `unsafe` blocks are
-syscall calls, unaligned reads of the kernel's records, and two `OwnedFd`
+show. `tests/btrfs.rs` runs the real fsid and path-rendering cases on a loopback
+btrfs in CI. `fuzz/` has three targets for malformed input. The `unsafe` blocks
+are syscall calls, unaligned reads of the kernel's records, and `OwnedFd`
 constructions, each with a `SAFETY` comment.
 
 ## Documentation
