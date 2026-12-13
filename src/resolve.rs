@@ -274,10 +274,11 @@ impl<'a, C: PathStore + ?Sized> PathResolver<'a, C> {
     /// Resolve a parent directory handle plus an entry name into a full path.
     ///
     /// The directory half is resolved first — from the store when it is there,
-    /// which is what makes a batch of events about one directory cost one
-    /// syscall rather than one per event — and then `name` is appended.  An
-    /// empty `name` means the path *is* the directory, which is how a `FID`
-    /// record resolves.
+    /// otherwise through `open_by_handle_at` — and then `name` is appended.
+    /// [`resolve_dir_memo`](Self::resolve_dir_memo) records the directory it
+    /// decoded, which is what makes a batch of events about one directory cost
+    /// one syscall rather than one per event.  An empty `name` means the path
+    /// *is* the directory, which is how a `FID` record resolves.
     ///
     /// A directory that is itself deleted yields the marker in the parent
     /// component, e.g. `/srv/gone (deleted)/child`: the entry named `child`
@@ -314,6 +315,41 @@ impl<'a, C: PathStore + ?Sized> PathResolver<'a, C> {
         handle: &[u8],
         name: &[u8],
     ) -> Result<PathBuf, ResolveError> {
+        self.resolve_dir_with(event_fsid, handle, name, |_| {})
+    }
+
+    /// [`resolve_dir`](Self::resolve_dir) plus [`PathMemo::remember`] for the
+    /// parent directory.
+    ///
+    /// A syscall resolution learns where the parent lives.  Recording that
+    /// path under `handle` is what lets a later event about another entry in
+    /// the same directory answer from the store instead of spending
+    /// `open_by_handle_at` again.  A store hit already knows the path and
+    /// writes nothing.  Errors are those of
+    /// [`resolve_dir`](Self::resolve_dir).
+    pub fn resolve_dir_memo<M: PathMemo + ?Sized>(
+        &self,
+        memo: &M,
+        event_fsid: EventFsid,
+        handle: &[u8],
+        name: &[u8],
+    ) -> Result<PathBuf, ResolveError> {
+        self.resolve_dir_with(event_fsid, handle, name, |dir| {
+            memo.remember(event_fsid, handle, dir)
+        })
+    }
+
+    /// The shared body of [`resolve_dir`] and [`resolve_dir_memo`].
+    ///
+    /// `remember_parent` runs only after `open_by_handle_at` answered, with
+    /// the directory path before the entry name is appended.
+    fn resolve_dir_with<F: FnOnce(&Path)>(
+        &self,
+        event_fsid: EventFsid,
+        handle: &[u8],
+        name: &[u8],
+        remember_parent: F,
+    ) -> Result<PathBuf, ResolveError> {
         // Validate before anything is resolved, so a name that cannot be a name
         // never causes a syscall.
         if !name.is_empty() && name != b"." {
@@ -343,6 +379,7 @@ impl<'a, C: PathStore + ?Sized> PathResolver<'a, C> {
             return Err(ResolveError::NoStoreHit { event_fsid });
         }
         let dir = resolve_file_handle_in(self.mounts.candidates(), Some(event_fsid), handle)?;
+        remember_parent(&dir);
         if name.is_empty() || name == b"." {
             return Ok(dir);
         }
@@ -437,9 +474,10 @@ impl<'a, C: PathStore + ?Sized> PathResolver<'a, C> {
     /// [`resolve_event`](Self::resolve_event), recording what it learns.
     ///
     /// The same resolution with the one thing the read-only form cannot do:
-    /// teach the store the handles it decoded, so an event about the same
-    /// directory — arriving later, or later in the same batch — resolves from
-    /// the store instead of spending `open_by_handle_at` again.
+    /// teach the store the parent directory and the entry's own handle, so an
+    /// event about the same directory — arriving later, or later in the same
+    /// batch — resolves from the store instead of spending `open_by_handle_at`
+    /// again.
     pub fn resolve_event_memo<M: PathMemo + ?Sized>(
         &self,
         memo: &M,
@@ -455,7 +493,7 @@ impl<'a, C: PathStore + ?Sized> PathResolver<'a, C> {
         let mut last = ResolveErrorKind::NoHandle;
 
         if let Some(handle) = event.dfid_name_handle() {
-            match self.resolve_dir(fsid, handle, event.dfid_name_raw()) {
+            match self.resolve_dir_memo(memo, fsid, handle, event.dfid_name_raw()) {
                 Ok(path) => {
                     // The parent is now in the store.  So is the entry itself when
                     // the record named one: an event about that same object
@@ -474,7 +512,11 @@ impl<'a, C: PathStore + ?Sized> PathResolver<'a, C> {
         }
 
         if let Some(side) = event.rename_source() {
-            match self.resolve_dir(fsid, side.handle(), side.name().as_bytes()) {
+            // A rename names parents, not the object, so the source side is the
+            // only thing this event can carry a path for.  Learning that parent
+            // is safe; the moved object's own handle is not recorded because the
+            // event carries it only with `FAN_REPORT_TARGET_FID`.
+            match self.resolve_dir_memo(memo, fsid, side.handle(), side.name().as_bytes()) {
                 Ok(path) => {
                     event.set_path(path);
                     return EventResolution::Resolved;

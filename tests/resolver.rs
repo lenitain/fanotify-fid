@@ -30,7 +30,7 @@ use fanotify_fid::consts::*;
 use fanotify_fid::fid::FidEvent;
 use fanotify_fid::handle::{
     EventFsid, FileHandle, HandleCache, Mounts, NoCache, PathMemo, ResolveErrorKind,
-    handle_from_fd, resolve_file_handle_in,
+    handle_from_fd, name_to_handle_at, open_by_handle_at, resolve_file_handle_in,
 };
 use fanotify_fid::resolve::{EventResolution, PathResolver};
 
@@ -134,14 +134,15 @@ fn a_real_directory_handle_resolves_and_then_costs_no_further_syscall() {
     let store = HandleCache::new();
     let mut resolver = PathResolver::new(&store, &mounts);
 
-    let first = resolver.resolve_handle(fsid, &handle).unwrap();
+    // The first call records what it learned.  The second must produce the
+    // identical answer, and must not need the filesystem to do it: with the
+    // syscall refused, only the store is left.
+    let first = resolver.resolve_handle_memo(&store, fsid, &handle).unwrap();
     assert_eq!(
         std::fs::canonicalize(&first).unwrap(),
         std::fs::canonicalize(dir.path()).unwrap(),
     );
 
-    // The second call must produce the identical answer, and must not need the
-    // filesystem to do it: with the syscall refused, only the store is left.
     resolver.set_syscall_fallback(false);
     assert_eq!(resolver.resolve_handle(fsid, &handle).unwrap(), first);
 }
@@ -173,7 +174,7 @@ fn a_batch_resolves_every_event_that_names_an_entry_in_a_marked_directory() {
         .unwrap();
     let store = HandleCache::new();
     let resolver = PathResolver::new(&store, &mounts);
-    let resolved = resolver.resolve_events(&mut events);
+    let resolved = resolver.resolve_events_memo(&store, &mut events);
     assert_eq!(
         resolved.resolved,
         events.len(),
@@ -185,10 +186,9 @@ fn a_batch_resolves_every_event_that_names_an_entry_in_a_marked_directory() {
         "one pass: nothing needed a parent first"
     );
 
-    // The point of the store: all three events share one parent handle, and it
-    // must be there afterwards, so a later batch about the same directory costs
-    // nothing.  Collected before borrowing the store, because the resolver is
-    // borrowed mutably by `resolve_events` above.
+    // The point of the store: all three events share one parent handle, and the
+    // memo form must leave it there, so a later batch about the same directory
+    // costs nothing.
     let parents: Vec<(EventFsid, FileHandle)> = events
         .iter()
         .filter_map(|e| e.fsid().zip(e.dfid_name_handle().map(<[u8]>::to_vec)))
@@ -209,6 +209,65 @@ fn a_batch_resolves_every_event_that_names_an_entry_in_a_marked_directory() {
             "{name} should carry a path ending in its name",
         );
     }
+}
+
+#[test]
+#[ignore = "needs CAP_DAC_READ_SEARCH: open_by_handle_at bypasses path permissions and is never allowed without it"]
+fn a_symlink_handle_resolves_to_the_link_itself() {
+    if !Capabilities::probe().has(common::CAP_DAC_READ_SEARCH) {
+        skip_without_cap_dac_read_search!("resolving a symlink handle");
+    }
+    let dir = tmpdir();
+    let target = dir.path().join("target");
+    std::fs::write(&target, b"payload").unwrap();
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+
+    // No `AT_SYMLINK_FOLLOW`, so the handle belongs to the link itself.  That
+    // is the premise the rest of the test needs, and it is also what a caller
+    // gets from the public path-based lookup.
+    let handle = name_to_handle_at(&link).unwrap();
+
+    // The `open_by_handle_at` contract: an `O_PATH` open of a symlink handle
+    // names the link and does not dereference it.  If this came back as the
+    // target, the descriptor would be regular and the rest would be moot.
+    let fd = open_by_handle_at(mount_fd_of(dir.path()).unwrap(), &handle).unwrap();
+    let opened = std::fs::File::from(fd);
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(
+            opened.metadata().unwrap().mode() & libc::S_IFMT,
+            libc::S_IFLNK,
+            "open_by_handle_at must open the link itself",
+        );
+    }
+
+    // The resolver reads the path through `/proc/self/fd` and then chooses
+    // `symlink_metadata` because the descriptor is a symlink.  Naming the
+    // target here would mean that choice, or the identity check, went wrong.
+    let fsid = EventFsid::of_marked_path(dir.path()).unwrap();
+    let mounts = Mounts::new()
+        .with_fd(mount_fd_of(dir.path()).unwrap())
+        .unwrap();
+    let store = HandleCache::new();
+    let resolver = PathResolver::new(&store, &mounts);
+    let resolved = resolver.resolve_handle(fsid, &handle).unwrap();
+
+    let identity = |path: &Path| {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = std::fs::symlink_metadata(path).unwrap();
+        (metadata.dev(), metadata.ino())
+    };
+    assert_ne!(
+        identity(&link),
+        identity(&target),
+        "the link and its target must be different objects for this test to mean anything",
+    );
+    assert_eq!(
+        identity(&resolved),
+        identity(&link),
+        "{resolved:?} must name the link, not its target",
+    );
 }
 
 // ── The `(deleted)` decision belongs to the caller ──

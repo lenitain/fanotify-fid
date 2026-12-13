@@ -1748,6 +1748,10 @@ mod tests {
     /// A path that names a different object is not accepted, and the deleted
     /// marker is accepted without a stat because there is no name left to ask.
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "miri's fstat and stat shims report different st_dev for the same file"
+    )]
     fn a_path_must_name_the_opened_object_to_be_returned() {
         let exe = std::env::current_exe().unwrap();
         let fd: OwnedFd = std::fs::File::open(&exe).unwrap().into();

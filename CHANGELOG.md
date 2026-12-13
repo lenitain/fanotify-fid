@@ -30,6 +30,9 @@ answer of a descriptor; the crate now distinguishes them too.
 - `tests/btrfs.rs` and a privileged GitHub Actions job: the job creates a
   loopback btrfs image, mounts the top level and two subvolumes, and runs the
   real fsid, multi-mount and path-rendering tests as root.
+- `PathResolver::resolve_dir_memo`: `resolve_dir` plus `PathMemo::remember`
+  for the parent directory, so a batch of events about one directory spends
+  one `open_by_handle_at` rather than one per event.
 
 ### Changed
 
@@ -55,6 +58,13 @@ answer of a descriptor; the crate now distinguishes them too.
   `add_any`.
 - `fsid_of_path` and `fsid_of_fd`; the raw `statfs` functions are
   `statfs_fsid_of_path` and `statfs_fsid_of_fd`.
+
+### Fixed
+
+- `resolve_event_memo` now records the parent directory handle of a
+  `DFID_NAME` event. Previously it recorded only the entry's own handle, so
+  every event about the same directory spent its own `open_by_handle_at` and
+  the multi-pass recovery never saw the parent's path.
 
 ## [0.9.0] - 2026-10-24
 

@@ -24,7 +24,7 @@ jobs:
       - run: cargo test --all-targets
 
   btrfs:
-    name: Btrfs (privileged path rendering)
+    name: Privileged path rendering (btrfs and handles)
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -81,6 +81,32 @@ jobs:
           set -e
           if grep -q '^SKIPPED:' "$RUNNER_TEMP/btrfs.log"; then
             echo "::error::the privileged btrfs tests skipped; they must run in this job"
+            exit 1
+          fi
+          exit "$status"
+      # The resolver tests need CAP_DAC_READ_SEARCH, which this root job
+      # already relies on for the btrfs tests.  Running them here keeps the
+      # privileged path-rendering checks (including symlink handles) in CI
+      # instead of leaving them to a manual `sudo cargo test -- --ignored`.
+      - name: Build the resolver test binary
+        run: |
+          set -euo pipefail
+          cargo test --test resolver --no-run --message-format=json > "$RUNNER_TEMP/resolver-build.json"
+          BIN=$(jq -r 'select(.reason == "compiler-artifact" and .target.name == "resolver" and .executable != null) | .executable' "$RUNNER_TEMP/resolver-build.json" | tail -1)
+          test -n "$BIN"
+          realpath "$BIN" > "$RUNNER_TEMP/resolver-bin"
+      - name: Run privileged resolver tests
+        run: |
+          set -euo pipefail
+          BIN=$(cat "$RUNNER_TEMP/resolver-bin")
+          mkdir -p "$RUNNER_TEMP/resolver-tmp"
+          set +e
+          sudo -E env TMPDIR="$RUNNER_TEMP/resolver-tmp" \
+            "$BIN" --ignored --test-threads=1 --nocapture 2>&1 | tee "$RUNNER_TEMP/resolver.log"
+          status=${PIPESTATUS[0]}
+          set -e
+          if grep -q '^SKIPPED:' "$RUNNER_TEMP/resolver.log"; then
+            echo "::error::the privileged resolver tests skipped; they must run in this job"
             exit 1
           fi
           exit "$status"
