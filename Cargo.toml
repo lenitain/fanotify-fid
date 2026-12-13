@@ -15,8 +15,8 @@ authors = ["lenitain <xt.zhu@qq.com>"]
 include = [
     "Cargo.toml",
     "LICENSE",
-    "CHANGELOG.md",
     "README.md",
+    "docs/",
     "src/",
     "tests/",
     "examples/",
