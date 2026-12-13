@@ -5,6 +5,54 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+This is a breaking redesign of the resolution identity model. The kernel
+distinguishes the fsid a mark caches (carried by every event) from the `statfs`
+answer of a descriptor; the crate now distinguishes them too.
+
+### Added
+
+- `EventFsid`: the fsid a mark caches and every FID event carries.
+  `EventFsid::of_marked_path` and `EventFsid::of_marked_fd` construct it from a
+  mark anchor; `raw` gives the underlying `(i32, i32)`.
+- `Mounts::add_for` / `with_fd_for`: register a descriptor under an event fsid
+  the caller supplies. This is the supported form for a `btrfs` top-level
+  filesystem mark resolved through a subvolume mount.
+- `ResolveError` and `ResolveErrorKind`: a resolution now says whether no
+  candidate answered the event fsid, candidates were tried and failed, a handle
+  opened without an identifying path, the store missed with the syscall
+  fallback off, or the handle/name was invalid.
+- Path verification: after `readlink`, the path is compared with the opened
+  descriptor's `fstat` identity. A path that does not name the opened object is
+  skipped, and a resolution that finds none is `Unidentified` instead of
+  returning a wrong path. A `" (deleted)"` path is returned unverified.
+
+### Changed
+
+- **Breaking:** `resolve_file_handle`, `resolve_file_handle_in`,
+  `PathResolver::resolve_handle`, `resolve_dir`, `resolve_handle_memo`,
+  `resolve_rename_target` and `known` now take `EventFsid` and/or return
+  `ResolveError`.
+- **Breaking:** `Candidate::fsid` is now `Candidate::event_fsid`; `FidEvent::fsid`
+  returns `Option<EventFsid>` and `set_fsid` takes one.
+- **Breaking:** `PathStore`, `PathMemo` and `HandleCache` are keyed by
+  `EventFsid`; `HandleCache::filesystems` is `scopes` and `forget_filesystem` is
+  `forget_scope`.
+- **Breaking:** `Mounts::on_filesystem` is `on_event`, and `fsid_at` is
+  `event_fsid_at`.
+- **Breaking:** `EventResolution::Unresolvable` now carries a
+  `ResolveErrorKind`.
+- `resolve_file_handle` and `resolve_file_handle_in` no longer return `EINVAL`
+  for an empty selection; that case is `NoCandidate { registered: 0 }`.
+
+### Removed
+
+- `Mounts::add_with_fsid` and `Mounts::add_unfiltered`; use `add_for` and
+  `add_any`.
+- `fsid_of_path` and `fsid_of_fd`; the raw `statfs` functions are
+  `statfs_fsid_of_path` and `statfs_fsid_of_fd`.
+
 ## [0.9.0] - 2026-10-24
 
 0.9.0 hardens the boundaries of the 0.8.0 shape without changing it. The default

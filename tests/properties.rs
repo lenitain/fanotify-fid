@@ -14,7 +14,7 @@
 
 use fanotify_fid::consts::*;
 use fanotify_fid::fid::FidEvent;
-use fanotify_fid::handle::{FileHandle, Fsid, HandleCache, Mounts, PathMemo};
+use fanotify_fid::handle::{EventFsid, FileHandle, HandleCache, Mounts, PathMemo};
 use fanotify_fid::resolve::{EventResolution, PathResolver};
 use std::path::{Path, PathBuf};
 
@@ -131,7 +131,7 @@ fn a_path_component_loses_exactly_one_marker_and_unmarked_paths_are_untouched() 
 }
 
 /// An event that names one entry of a parent directory, owned.
-fn event_naming(fsid: Fsid, handle: &[u8], name: &str) -> FidEvent<'static> {
+fn event_naming(fsid: EventFsid, handle: &[u8], name: &str) -> FidEvent<'static> {
     let mut event = FidEvent::new();
     event.set_mask(FAN_CREATE);
     event.set_fsid(fsid);
@@ -149,7 +149,7 @@ fn paths_of(events: &[FidEvent<'_>]) -> Vec<Option<PathBuf>> {
 #[test]
 fn resolving_a_batch_converges_and_a_second_pass_changes_nothing() {
     let mut rng = Rng::new(0x_C0FF_EE00);
-    let fsid: Fsid = (0x1234, 0x5678);
+    let fsid = EventFsid::from_raw((0x1234, 0x5678));
     let known: FileHandle = vec![1, 2, 3, 4, 5, 6, 7, 8];
     let unknown: FileHandle = vec![9, 9, 9, 9, 9, 9, 9, 9];
 
@@ -223,7 +223,7 @@ fn resolving_a_batch_converges_and_a_second_pass_changes_nothing() {
 #[test]
 fn resolve_event_says_exactly_whether_the_event_ended_with_a_path() {
     let mut rng = Rng::new(0x_D15C_0BA1);
-    let fsid: Fsid = (7, 11);
+    let fsid = EventFsid::from_raw((7, 11));
     let known: FileHandle = vec![4, 4, 4, 4];
     let unknown: FileHandle = vec![5, 5, 5, 5];
 

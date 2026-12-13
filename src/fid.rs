@@ -94,7 +94,7 @@ use std::sync::Arc;
 
 use crate::consts::*;
 use crate::error::FanotifyError;
-use crate::handle::Fsid;
+use crate::handle::EventFsid;
 use crate::parse::{EventStop, ParseReport};
 
 /// `sizeof(struct fanotify_event_metadata)`.
@@ -285,7 +285,7 @@ impl From<OwnedFd> for Pidfd {
 pub struct FidEvent<'buf> {
     mask: u64,
     pid: i32,
-    fsid: Option<Fsid>,
+    fsid: Option<EventFsid>,
     dfid_name_handle: Option<Cow<'buf, [u8]>>,
     dfid_name_name: Option<Cow<'buf, [u8]>>,
     self_handle: Option<Cow<'buf, [u8]>>,
@@ -467,8 +467,11 @@ impl<'buf> FidEvent<'buf> {
         self
     }
 
-    /// Set the filesystem id the event's handles belong to.
-    pub fn set_fsid(&mut self, fsid: Fsid) -> &mut Self {
+    /// Set the fsid the event carries.
+    ///
+    /// This is the matching mark's cached fsid, not necessarily the `statfs`
+    /// answer of the descriptor a caller resolves through.  See [`EventFsid`].
+    pub fn set_fsid(&mut self, fsid: EventFsid) -> &mut Self {
         self.fsid = Some(fsid);
         self
     }
@@ -585,16 +588,21 @@ impl<'buf> FidEvent<'buf> {
         self.pid
     }
 
-    /// The filesystem the event's handles belong to, as the record reported it.
+    /// The fsid the matching mark cached and this event carries.
     ///
-    /// Handle bytes are only unique *within* one filesystem, so this is what
-    /// makes them interpretable at all: it is the filter
+    /// Handle bytes are only unique *within* one event-fsid scope, so this is
+    /// what makes them interpretable at all: it is the filter
     /// [`resolve_file_handle`](crate::handle::resolve_file_handle) needs, and
     /// what tells you which of your mount descriptors applies.
     ///
+    /// On `btrfs` a filesystem mark on the top level puts the top-level fsid on
+    /// every event, including events about files in subvolumes; a descriptor on
+    /// a subvolume mount reports the subvolume's fsid instead.  Register such a
+    /// descriptor with [`Mounts::add_for`](crate::handle::Mounts::add_for).
+    ///
     /// `None` for an event that carries no FID-style record — an overflow, or a
     /// mount event.
-    pub fn fsid(&self) -> Option<Fsid> {
+    pub fn fsid(&self) -> Option<EventFsid> {
         self.fsid
     }
 
@@ -1240,7 +1248,7 @@ fn carries_deleted_marker(path: &Path) -> bool {
 /// Split a `fsid + file_handle` payload.
 ///
 /// The returned handle borrows `buf`, so a parsed event copies nothing.
-fn split_fsid_handle(buf: &[u8], at: usize, len: usize) -> Option<(Fsid, &[u8])> {
+fn split_fsid_handle(buf: &[u8], at: usize, len: usize) -> Option<(EventFsid, &[u8])> {
     let fsid = read_fsid(buf, at, len)?;
     let handle = read_file_handle(buf, at + FSID_SIZE, len.checked_sub(FSID_SIZE)?)?;
     Some((fsid, handle))
@@ -1251,7 +1259,7 @@ fn split_fsid_handle(buf: &[u8], at: usize, len: usize) -> Option<(Fsid, &[u8])>
 /// The name runs to the end of the record, minus the padding the kernel adds to
 /// align the record on an 8-byte boundary, and is NUL-terminated.  Both the
 /// handle and the name borrow `buf`.
-fn split_fsid_handle_name(buf: &[u8], at: usize, len: usize) -> Option<(Fsid, &[u8], &[u8])> {
+fn split_fsid_handle_name(buf: &[u8], at: usize, len: usize) -> Option<(EventFsid, &[u8], &[u8])> {
     let fsid = read_fsid(buf, at, len)?;
     let after_fsid = at + FSID_SIZE;
     let handle = read_file_handle(buf, after_fsid, len.checked_sub(FSID_SIZE)?)?;
@@ -1267,14 +1275,14 @@ fn split_fsid_handle_name(buf: &[u8], at: usize, len: usize) -> Option<(Fsid, &[
     Some((fsid, handle, name))
 }
 
-/// The `fsid` field, as the pair of `int`s a later `statfs` call also reports.
-fn read_fsid(buf: &[u8], at: usize, len: usize) -> Option<Fsid> {
+/// The `fsid` field, as the value a mark caches and an event carries.
+fn read_fsid(buf: &[u8], at: usize, len: usize) -> Option<EventFsid> {
     if len < FSID_SIZE {
         return None;
     }
     let first = read_u32(buf, at, len)? as i32;
     let second = read_u32(buf, at + 4, len - 4)? as i32;
-    Some((first, second))
+    Some(EventFsid::from_raw((first, second)))
 }
 
 /// A `struct file_handle`, taken as the exact bytes the filesystem produced.
@@ -1416,6 +1424,10 @@ mod tests {
         out
     }
 
+    fn event_fsid(first: i32, second: i32) -> EventFsid {
+        EventFsid::from_raw((first, second))
+    }
+
     /// The body of a `FID`/`DFID` record: an fsid followed by a file handle.
     fn fid_record_payload(fsid: (i32, i32), handle_len: usize) -> Vec<u8> {
         let mut out = Vec::new();
@@ -1482,7 +1494,7 @@ mod tests {
         assert_eq!(events.len(), 1);
         let ev = &events[0];
         assert_eq!(ev.mask(), FAN_CREATE);
-        assert_eq!(ev.fsid(), Some((7, 42)));
+        assert_eq!(ev.fsid(), Some(event_fsid(7, 42)));
         assert_eq!(ev.dfid_name_str(), Some("hello"));
         assert_eq!(ev.dfid_name_raw(), b"hello");
         assert_eq!(
@@ -1531,7 +1543,7 @@ mod tests {
             events[0].self_handle().unwrap().len(),
             crate::handle::FILE_HANDLE_HEADER_SIZE + 16
         );
-        assert_eq!(events[0].fsid(), Some((1, 2)));
+        assert_eq!(events[0].fsid(), Some(event_fsid(1, 2)));
     }
 
     #[test]
@@ -1649,7 +1661,7 @@ mod tests {
         );
 
         // The next record is parsed, exactly once.
-        assert_eq!(events[0].fsid(), Some((7, 9)));
+        assert_eq!(events[0].fsid(), Some(event_fsid(7, 9)));
         assert_eq!(events[0].self_handle().map(<[u8]>::len), Some(16));
     }
 
@@ -1795,7 +1807,7 @@ mod tests {
 
         assert_eq!(owned.len(), 1);
         assert_eq!(owned[0].dfid_name_str(), Some("hello"));
-        assert_eq!(owned[0].fsid(), Some((7, 42)));
+        assert_eq!(owned[0].fsid(), Some(event_fsid(7, 42)));
         assert_eq!(owned[0].dfid_name_handle().unwrap().len(), 20);
     }
 

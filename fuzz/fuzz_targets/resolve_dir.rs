@@ -10,24 +10,27 @@
 
 #![no_main]
 
-use fanotify_fid::handle::{FileHandle, Fsid, HandleCache, Mounts, PathStore};
+use fanotify_fid::handle::{
+    EventFsid, FileHandle, HandleCache, Mounts, PathMemo, ResolveErrorKind,
+};
 use fanotify_fid::resolve::PathResolver;
 use libfuzzer_sys::fuzz_target;
 use std::path::{Component, PathBuf};
 
 fuzz_target!(|data: &[u8]| {
-    const FSID: Fsid = (0x5eed, 2);
+    let fsid = EventFsid::from_raw((0x5eed, 2));
     let base = PathBuf::from("/srv/base");
     let handle: FileHandle = vec![0u8; 12];
 
     // A store hit answers the directory half without a syscall, so the only
     // input that matters is `data`.  The store copies what it keeps, so the base
     // is recorded by reference and stays this closure's to compare against.
-    let mut store = HandleCache::new();
-    PathStore::insert(&mut store, FSID, &handle, base.as_path());
-    let mut resolver = PathResolver::with_store(Mounts::new(), store);
+    let store = HandleCache::new();
+    PathMemo::remember(&store, fsid, &handle, base.as_path());
+    let mounts = Mounts::new();
+    let resolver = PathResolver::new(&store, &mounts);
 
-    match resolver.resolve_dir(FSID, &handle, data) {
+    match resolver.resolve_dir(fsid, &handle, data) {
         Ok(path) => {
             assert!(
                 path.starts_with(&base),
@@ -38,10 +41,10 @@ fuzz_target!(|data: &[u8]| {
                 "{path:?} contains a parent component for name {data:?}"
             );
         }
-        Err(e) => assert_eq!(
-            e.kind(),
-            std::io::ErrorKind::InvalidInput,
-            "a refused name must be refused as invalid input"
+        Err(error) => assert_eq!(
+            error.kind(),
+            ResolveErrorKind::InvalidName,
+            "a refused name must be refused as an invalid name"
         ),
     }
 });

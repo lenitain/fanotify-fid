@@ -29,8 +29,8 @@ use common::{Capabilities, mount_fd_of, tmpdir};
 use fanotify_fid::consts::*;
 use fanotify_fid::fid::FidEvent;
 use fanotify_fid::handle::{
-    FileHandle, Fsid, HandleCache, Mounts, NoCache, PathMemo, handle_from_fd,
-    resolve_file_handle_in,
+    EventFsid, FileHandle, HandleCache, Mounts, NoCache, PathMemo, ResolveErrorKind,
+    handle_from_fd, resolve_file_handle_in,
 };
 use fanotify_fid::resolve::{EventResolution, PathResolver};
 
@@ -40,7 +40,7 @@ use fanotify_fid::resolve::{EventResolution, PathResolver};
 /// here borrows a buffer.
 fn event_for(dir: &Path, entry: &str) -> FidEvent<'static> {
     let dir_handle = handle_from_fd(std::fs::File::open(dir).unwrap()).unwrap();
-    let fsid = fanotify_fid::handle::fsid_of_path(dir).unwrap();
+    let fsid = EventFsid::of_marked_path(dir).unwrap();
     let mut event = FidEvent::new();
     event.set_mask(FAN_CREATE);
     event.set_fsid(fsid);
@@ -53,7 +53,7 @@ fn event_for(dir: &Path, entry: &str) -> FidEvent<'static> {
 
 #[test]
 fn a_known_handle_is_answered_without_asking_the_filesystem() {
-    let fsid: Fsid = (0x1234, 0x5678);
+    let fsid = EventFsid::from_raw((0x1234, 0x5678));
     let handle: FileHandle = vec![9, 8, 7, 6, 5, 4, 3, 2];
 
     // Deliberately not a real handle on a real filesystem: if this resolves, it
@@ -83,14 +83,19 @@ fn with_the_syscall_refused_a_store_miss_is_exdev_rather_than_a_silent_none() {
     let mut resolver = PathResolver::new(&NoCache, &mounts);
     resolver.set_syscall_fallback(false);
     let err = resolver
-        .resolve_handle((1, 2), &[0u8; 12])
+        .resolve_handle(EventFsid::from_raw((1, 2)), &[0u8; 12])
         .expect_err("nothing knows this handle");
-    assert_eq!(err.raw_os_error(), Some(libc::EXDEV));
+    assert_eq!(err.kind(), ResolveErrorKind::NoStoreHit);
+    assert_eq!(
+        io::Error::from(err).raw_os_error(),
+        Some(libc::EXDEV),
+        "the io::Error conversion keeps the old errno"
+    );
 }
 
 #[test]
 fn knowledge_survives_across_calls_and_across_events() {
-    let fsid: Fsid = (7, 7);
+    let fsid = EventFsid::from_raw((7, 7));
     let handle: FileHandle = vec![1, 1, 1, 1, 1, 1, 1, 1];
     let store = HandleCache::new();
     PathMemo::remember(&store, fsid, &handle, &PathBuf::from("/one/answer"));
@@ -120,7 +125,7 @@ fn a_real_directory_handle_resolves_and_then_costs_no_further_syscall() {
         skip_without_cap_dac_read_search!("resolving a handle to a path");
     }
     let dir = tmpdir();
-    let fsid = fanotify_fid::handle::fsid_of_path(dir.path()).unwrap();
+    let fsid = EventFsid::of_marked_path(dir.path()).unwrap();
     let handle = handle_from_fd(std::fs::File::open(dir.path()).unwrap()).unwrap();
 
     let mounts = Mounts::new()
@@ -184,7 +189,7 @@ fn a_batch_resolves_every_event_that_names_an_entry_in_a_marked_directory() {
     // must be there afterwards, so a later batch about the same directory costs
     // nothing.  Collected before borrowing the store, because the resolver is
     // borrowed mutably by `resolve_events` above.
-    let parents: Vec<(Fsid, FileHandle)> = events
+    let parents: Vec<(EventFsid, FileHandle)> = events
         .iter()
         .filter_map(|e| e.fsid().zip(e.dfid_name_handle().map(<[u8]>::to_vec)))
         .collect();
@@ -273,14 +278,17 @@ fn a_mount_learns_its_own_filesystem_from_the_kernel() {
     assert_eq!(mounts.len(), 1);
     assert!(!mounts.is_empty());
 
-    let learned = mounts.fsid_at(0).expect("fstatfs must answer");
-    assert_eq!(
-        learned,
-        fanotify_fid::handle::fsid_of_path(dir.path()).unwrap(),
-    );
+    let learned = mounts.event_fsid_at(0).expect("fstatfs must answer");
+    assert_eq!(learned, EventFsid::of_marked_path(dir.path()).unwrap());
     // And asking for it selects the descriptor, while another does not.
-    assert_eq!(mounts.on_filesystem(learned).len(), 1);
-    assert_eq!(mounts.on_filesystem((learned.0 ^ 1, learned.1)).len(), 0);
+    assert_eq!(mounts.on_event(learned).len(), 1);
+    let (first, second) = learned.raw();
+    assert_eq!(
+        mounts
+            .on_event(EventFsid::from_raw((first ^ 1, second)))
+            .len(),
+        0
+    );
     assert_eq!(mounts.candidates().count(), 1);
 }
 
@@ -296,60 +304,69 @@ fn the_pre_probed_resolution_answers_for_the_fsids_it_was_given() {
     // is reached at all, so the two outcomes below are the filter working, and
     // the error is whatever the filesystem says about a handle that is not one.
     let dir = tmpdir();
-    let claimed = (0xfeed, 7);
-    // Built with `add_with_fsid` rather than `add`: the point of the test is a
-    // fsid this crate did not read, which is also the one way to get the filter
-    // to select or skip a descriptor on purpose.
+    let claimed = EventFsid::from_raw((0xfeed, 7));
+    // Built with `add_for` rather than `add`: the point of the test is an event
+    // fsid this crate did not read, which is the one way to select or skip a
+    // descriptor on purpose.
     let mut mounts = Mounts::new();
     mounts
-        .add_with_fsid(mount_fd_of(dir.path()).unwrap(), claimed)
+        .add_for(mount_fd_of(dir.path()).unwrap(), claimed)
         .unwrap();
     let handle: FileHandle = vec![0u8; 12];
 
     // The fsid it was told: the descriptor is selected and the syscall is spent,
-    // so the answer is the filesystem's — never `EXDEV`, which means "nothing
-    // was tried".
+    // so the answer is the filesystem's — never `NoCandidate`, which means
+    // "nothing was tried".
     let tried = resolve_file_handle_in(mounts.candidates(), Some(claimed), &handle).unwrap_err();
-    assert_ne!(
-        tried.raw_os_error(),
-        Some(libc::EXDEV),
+    assert!(
+        matches!(
+            tried.kind(),
+            ResolveErrorKind::Attempts { .. } | ResolveErrorKind::Unidentified
+        ),
         "a matching fsid must reach the descriptor: {tried:?}",
     );
 
     // A different fsid: nothing matches, so nothing is tried and the caller
     // hears the registration gap rather than an errno about the handle.
-    let gap =
-        resolve_file_handle_in(mounts.candidates(), Some((claimed.0 ^ 1, 0)), &handle).unwrap_err();
-    assert_eq!(gap.raw_os_error(), Some(libc::EXDEV));
+    let (first, second) = claimed.raw();
+    let gap = resolve_file_handle_in(
+        mounts.candidates(),
+        Some(EventFsid::from_raw((first ^ 1, second))),
+        &handle,
+    )
+    .unwrap_err();
+    assert_eq!(gap.kind(), ResolveErrorKind::NoCandidate { registered: 1 });
+    assert_eq!(io::Error::from(gap).raw_os_error(), Some(libc::EXDEV));
 
     // The shape check runs before any descriptor is used, on the same grounds.
     // It is this crate's own `InvalidInput`, not a raw kernel errno: the kernel
     // never saw the call.
     let short = resolve_file_handle_in(mounts.candidates(), Some(claimed), b"short").unwrap_err();
-    assert_eq!(short.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(short.kind(), ResolveErrorKind::InvalidHandle);
+    assert_eq!(io::Error::from(short).kind(), io::ErrorKind::InvalidInput);
 }
 
 #[test]
-fn an_unfiltered_mount_is_tried_for_an_fsid_its_probe_never_saw() {
+fn an_any_mount_is_tried_for_an_fsid_its_probe_never_saw() {
     // The escape hatch, without needing `btrfs` to demonstrate it: a descriptor
     // that carries no fsid is selected for an fsid no probe could have produced,
-    // so the resolution spends the syscall instead of answering `EXDEV`.
+    // so the resolution spends the syscall instead of answering `NoCandidate`.
     let dir = tmpdir();
-    let claimed = (0xfeed, 7);
+    let claimed = EventFsid::from_raw((0xfeed, 7));
     let mut mounts = Mounts::new();
-    mounts
-        .add_unfiltered(mount_fd_of(dir.path()).unwrap())
-        .unwrap();
+    mounts.add_any(mount_fd_of(dir.path()).unwrap()).unwrap();
 
-    assert_eq!(mounts.fsid_at(0), None);
-    assert_eq!(mounts.on_filesystem(claimed).len(), 1);
+    assert_eq!(mounts.event_fsid_at(0), None);
+    assert_eq!(mounts.on_event(claimed).len(), 1);
 
     let attempted =
         resolve_file_handle_in(mounts.candidates(), Some(claimed), &[0u8; 12]).unwrap_err();
-    assert_ne!(
-        attempted.raw_os_error(),
-        Some(libc::EXDEV),
-        "an unfiltered descriptor must be tried, not skipped: {attempted:?}",
+    assert!(
+        matches!(
+            attempted.kind(),
+            ResolveErrorKind::Attempts { .. } | ResolveErrorKind::Unidentified
+        ),
+        "an any-fsid descriptor must be tried, not skipped: {attempted:?}",
     );
 }
 
@@ -376,58 +393,82 @@ fn filesystem_type(path: &Path) -> i64 {
 const BTRFS_SUPER_MAGIC: i64 = 0x9123_683E;
 
 #[test]
-#[ignore = "needs a btrfs host whose working directory is on a subvolume other than /"]
-fn a_subvolume_mount_is_filtered_out_until_it_is_added_unfiltered() {
-    // The case the escape hatch exists for, against the filesystem that motivated
-    // it.  `btrfs` reports one fsid per subvolume, so `/` and the working
-    // directory answer `statfs` differently although both are one `btrfs`; an
-    // event about a file here carries this subvolume's id, which a descriptor
-    // added from `/` does not match.
+#[ignore = "needs btrfs: set FANOTIFY_FID_BTRFS_TOP to a top-level subvolume mount and FANOTIFY_FID_BTRFS_SUB to a subvolume mount"]
+fn a_subvolume_mount_answers_for_the_top_level_mark_fsid() {
+    // The real whole-filesystem shape: the mark is on the top level, so every
+    // event carries the top-level fsid; the descriptor the caller resolves
+    // through is a subvolume mount, whose own `statfs` answer is different.
     //
-    // `#[ignore]`d because no other layout can show it.  Run it explicitly with
-    // `cargo test -- --ignored`; the premise is asserted, so a host that does not
-    // have the layout fails instead of reporting a pass for work it did not do.
-    let here = std::env::current_dir().unwrap();
+    // `add` records the descriptor's subvolume fsid and the top-level event is
+    // filtered out.  `add_for` records the top-level fsid, which is the claim
+    // that makes the same descriptor answer those events.  The descriptor still
+    // decides which mount's paths are rendered.
+    let top_path = std::env::var_os("FANOTIFY_FID_BTRFS_TOP")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/mnt/btrfs-top"));
+    let sub_path = std::env::var_os("FANOTIFY_FID_BTRFS_SUB")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().unwrap());
     assert_eq!(
-        filesystem_type(&here),
+        filesystem_type(&top_path),
         BTRFS_SUPER_MAGIC,
-        "run this on btrfs: the divergence is the filesystem's",
+        "set FANOTIFY_FID_BTRFS_TOP to a top-level btrfs subvolume mount",
     );
-    assert_eq!(filesystem_type(Path::new("/")), BTRFS_SUPER_MAGIC);
+    assert_eq!(
+        filesystem_type(&sub_path),
+        BTRFS_SUPER_MAGIC,
+        "set FANOTIFY_FID_BTRFS_SUB to a btrfs subvolume mount",
+    );
 
-    let here_fsid = fanotify_fid::handle::fsid_of_path(&here).unwrap();
-    let root_fsid = fanotify_fid::handle::fsid_of_path("/").unwrap();
+    let top_fsid = EventFsid::of_marked_path(&top_path).unwrap();
+    let sub_fsid = EventFsid::of_marked_path(&sub_path).unwrap();
     assert_ne!(
-        here_fsid, root_fsid,
-        "the working directory is in /'s subvolume; run this from another one",
+        top_fsid, sub_fsid,
+        "the subvolume mount must answer a different statfs fsid from the top level",
     );
 
-    let root = std::fs::File::open("/").unwrap();
+    let sub = std::fs::File::open(&sub_path).unwrap();
     let handle: FileHandle = vec![0u8; 12];
 
-    // `add`: the descriptor learned `/`'s fsid, the event names this subvolume's,
-    // so the filter skips the only descriptor there is — and `EXDEV` blames the
-    // caller for a descriptor that was registered and would have been tried.
+    // `add`: the descriptor learned the subvolume's fsid, the event carries the
+    // top-level mark's fsid, so the filter skips the descriptor without trying
+    // it.  The error says a descriptor exists but none answers this fsid.
     let mut filtered = Mounts::new();
-    filtered.add(&root).unwrap();
-    assert_eq!(filtered.fsid_at(0), Some(root_fsid));
+    filtered.add(&sub).unwrap();
+    assert_eq!(filtered.event_fsid_at(0), Some(sub_fsid));
     let refused =
-        resolve_file_handle_in(filtered.candidates(), Some(here_fsid), &handle).unwrap_err();
+        resolve_file_handle_in(filtered.candidates(), Some(top_fsid), &handle).unwrap_err();
     assert_eq!(
-        refused.raw_os_error(),
-        Some(libc::EXDEV),
-        "the filter is what refuses it, before any syscall: {refused:?}",
+        refused.kind(),
+        ResolveErrorKind::NoCandidate { registered: 1 },
+        "the filter refuses it before any syscall: {refused:?}",
     );
 
-    // `add_unfiltered`: the same descriptor, wanted for the same fsid, reached.
-    let mut unfiltered = Mounts::new();
-    unfiltered.add_unfiltered(&root).unwrap();
+    // `add_for`: the same descriptor, declared to answer the top-level mark's
+    // events.  The syscall is reached; its result is the filesystem's.
+    let mut registered = Mounts::new();
+    registered.add_for(&sub, top_fsid).unwrap();
+    assert_eq!(registered.event_fsid_at(0), Some(top_fsid));
     let attempted =
-        resolve_file_handle_in(unfiltered.candidates(), Some(here_fsid), &handle).unwrap_err();
-    assert_ne!(
-        attempted.raw_os_error(),
-        Some(libc::EXDEV),
-        "the escape hatch must reach the descriptor: {attempted:?}",
+        resolve_file_handle_in(registered.candidates(), Some(top_fsid), &handle).unwrap_err();
+    assert!(
+        matches!(
+            attempted.kind(),
+            ResolveErrorKind::Attempts { .. } | ResolveErrorKind::Unidentified
+        ),
+        "a declared top-level fsid must reach the descriptor: {attempted:?}",
+    );
+
+    // The descriptor's own subvolume fsid still selects it for an inode mark on
+    // that subvolume; `add` was not wrong, it was answering a different scope.
+    let inode_mark =
+        resolve_file_handle_in(filtered.candidates(), Some(sub_fsid), &handle).unwrap_err();
+    assert!(
+        matches!(
+            inode_mark.kind(),
+            ResolveErrorKind::Attempts { .. } | ResolveErrorKind::Unidentified
+        ),
+        "the subvolume fsid must reach the same descriptor: {inode_mark:?}",
     );
 }
 
@@ -438,16 +479,18 @@ fn one_handles_bytes_on_two_filesystems_are_two_entries() {
     // out the same bytes for its root — so a store keyed on bytes alone would
     // answer with another filesystem's path.
     let handle: FileHandle = vec![4, 4, 4, 4, 4, 4, 4, 4];
+    let one = EventFsid::from_raw((1, 0));
+    let two = EventFsid::from_raw((2, 0));
     let store = HandleCache::new();
-    PathMemo::remember(&store, (1, 0), &handle, &PathBuf::from("/fs-one/root"));
-    PathMemo::remember(&store, (2, 0), &handle, &PathBuf::from("/fs-two/root"));
+    PathMemo::remember(&store, one, &handle, &PathBuf::from("/fs-one/root"));
+    PathMemo::remember(&store, two, &handle, &PathBuf::from("/fs-two/root"));
 
     assert_eq!(
-        store.path_of((1, 0), &handle),
+        store.path_of(one, &handle),
         Some(PathBuf::from("/fs-one/root")),
     );
     assert_eq!(
-        store.path_of((2, 0), &handle),
+        store.path_of(two, &handle),
         Some(PathBuf::from("/fs-two/root")),
     );
 }
@@ -486,7 +529,7 @@ fn an_event_whose_answer_is_unavailable_is_distinguishable_from_one_with_nothing
     let resolver = PathResolver::new(&NoCache, &mounts);
     assert_eq!(
         resolver.resolve_event(&mut event),
-        EventResolution::Unresolvable,
+        EventResolution::Unresolvable(ResolveErrorKind::NoCandidate { registered: 0 }),
     );
     assert!(!event.has_path());
     // The kernel's own facts are untouched by a failed resolution.
@@ -514,7 +557,7 @@ fn an_event_that_already_carries_a_path_is_not_resolved_twice() {
     assert!(!event.has_path());
     assert_eq!(
         resolver.resolve_event(&mut event),
-        EventResolution::Unresolvable,
+        EventResolution::Unresolvable(ResolveErrorKind::NoCandidate { registered: 0 }),
     );
 }
 
@@ -527,9 +570,10 @@ fn a_resolution_failure_is_not_reported_as_an_io_error() {
     let mounts = Mounts::new();
     let resolver = PathResolver::new(&NoCache, &mounts);
     let err = resolver
-        .resolve_handle((3, 4), &[0u8; 4])
+        .resolve_handle(EventFsid::from_raw((3, 4)), &[0u8; 4])
         .expect_err("four bytes is not a file handle");
-    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(err.kind(), ResolveErrorKind::InvalidHandle);
+    assert_eq!(io::Error::from(err).kind(), io::ErrorKind::InvalidInput);
 }
 
 #[test]
@@ -538,7 +582,7 @@ fn a_directorys_own_entry_name_does_not_end_up_in_the_path() {
     // `PathBuf::push(".")` would answer `/srv/data/.` — equal to `/srv/data` by
     // `Path::components` and so by `==`, but a different string to `display`,
     // to a `HashMap` key, or to any consumer that compares bytes.
-    let fsid: Fsid = (3, 4);
+    let fsid = EventFsid::from_raw((3, 4));
     let handle: FileHandle = vec![2, 2, 2, 2, 2, 2, 2, 2];
     let store = HandleCache::new();
     PathMemo::remember(&store, fsid, &handle, &PathBuf::from("/srv/data"));
@@ -557,7 +601,7 @@ fn a_directorys_own_entry_name_does_not_end_up_in_the_path() {
 
 #[test]
 fn resolve_events_separates_resolving_from_re_seeing() {
-    let fsid: Fsid = (5, 6);
+    let fsid = EventFsid::from_raw((5, 6));
     let known: FileHandle = vec![1, 2, 3, 4, 5, 6, 7, 8];
     let unknown: FileHandle = vec![8, 7, 6, 5, 4, 3, 2, 1];
 
@@ -598,7 +642,7 @@ fn resolve_events_counts_a_pass_per_level_of_recovery() {
     // names the known handle.  Only pre-seeding can resolve `child`, so it has to
     // wait for `parent` — which is the whole reason the loop repeats, and the
     // reason `passes` exists as a number.
-    let fsid: Fsid = (7, 8);
+    let fsid = EventFsid::from_raw((7, 8));
     let root: FileHandle = vec![1, 1, 1, 1, 1, 1, 1, 1];
 
     let store = HandleCache::new();
@@ -621,7 +665,7 @@ fn resolve_events_counts_a_pass_per_level_of_recovery() {
 
 /// A hand-built event naming one entry in a directory, for the resolver tests
 /// above that must not touch a real filesystem.
-fn naming(fsid: Fsid, parent: &[u8], entry: &str) -> FidEvent<'static> {
+fn naming(fsid: EventFsid, parent: &[u8], entry: &str) -> FidEvent<'static> {
     let mut event = FidEvent::new();
     event.set_fsid(fsid);
     event.set_dfid_name(parent.to_vec(), entry.as_bytes().to_vec());
@@ -633,8 +677,8 @@ fn forgetting_the_last_handle_of_a_filesystem_drops_its_level() {
     // A rename invalidates one handle, not a filesystem, so `forget` must leave
     // the neighbours alone — and a cache for a long run must not accumulate an
     // empty level per filesystem it ever saw.
-    let fsid: Fsid = (1, 1);
-    let other: Fsid = (2, 2);
+    let fsid = EventFsid::from_raw((1, 1));
+    let other = EventFsid::from_raw((2, 2));
     let one: FileHandle = vec![1; 8];
     let two: FileHandle = vec![2; 8];
 
@@ -643,7 +687,7 @@ fn forgetting_the_last_handle_of_a_filesystem_drops_its_level() {
     PathMemo::remember(&store, fsid, &two, &PathBuf::from("/two"));
     PathMemo::remember(&store, other, &one, &PathBuf::from("/other-one"));
     assert_eq!(store.len(), 3);
-    assert_eq!(store.filesystems(), 2);
+    assert_eq!(store.scopes(), 2);
 
     PathMemo::forget(&store, fsid, &one);
     assert_eq!(store.path_of(fsid, &one), None);
@@ -657,16 +701,16 @@ fn forgetting_the_last_handle_of_a_filesystem_drops_its_level() {
         Some(PathBuf::from("/other-one")),
         "the same bytes on another filesystem are a different entry",
     );
-    assert_eq!(store.filesystems(), 2, "one handle left on each filesystem");
+    assert_eq!(store.scopes(), 2, "one handle left on each filesystem");
 
     PathMemo::forget(&store, fsid, &two);
-    assert_eq!(store.filesystems(), 1, "the emptied level is gone");
+    assert_eq!(store.scopes(), 1, "the emptied level is gone");
     assert!(!store.is_empty(), "the other filesystem is still known");
 
     PathMemo::forget(&store, other, &one);
     assert!(store.is_empty(), "nothing is known now");
     assert_eq!(store.len(), 0);
-    assert_eq!(store.filesystems(), 0);
+    assert_eq!(store.scopes(), 0);
 }
 
 #[test]
@@ -678,7 +722,7 @@ fn known_answers_without_spending_a_syscall_and_keeps_no_borrow() {
     // keeps the copy.  Resolution does not go through it: `resolve_dir` reads
     // through `PathStore::with_path`, which hands the borrow to a closure for
     // the duration of the call, so a resolution that only reads copies nothing.
-    let fsid: Fsid = (4, 2);
+    let fsid = EventFsid::from_raw((4, 2));
     let handle: FileHandle = vec![6; 8];
     let store = HandleCache::new();
     PathMemo::remember(&store, fsid, &handle, &PathBuf::from("/known/answer"));

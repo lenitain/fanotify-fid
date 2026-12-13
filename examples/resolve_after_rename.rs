@@ -21,13 +21,13 @@ use std::path::Path;
 
 use fanotify_fid::consts::{FAN_ONDIR, FAN_RENAME};
 use fanotify_fid::fid::{FidEvent, RenameSide};
-use fanotify_fid::handle::{Fsid, HandleCache, Mounts, PathMemo};
+use fanotify_fid::handle::{EventFsid, HandleCache, Mounts, PathMemo};
 use fanotify_fid::resolve::PathResolver;
 
-/// The filesystem the example's handles belong to.
-const FSID: Fsid = (7, 9);
-/// A second filesystem, so that the per-filesystem invalidation is visible.
-const OTHER_FSID: Fsid = (8, 1);
+/// The event-fsid scope the example's handles belong to.
+const FSID: EventFsid = EventFsid::from_raw((7, 9));
+/// A second scope, so that per-scope invalidation is visible.
+const OTHER_FSID: EventFsid = EventFsid::from_raw((8, 1));
 
 // Handles are opaque bytes.  These stand in for what the kernel reports.
 const OLD_PARENT: &[u8] = b"handle:/data";
@@ -102,7 +102,7 @@ fn invalidate(cache: &HandleCache, event: &FidEvent<'_>) -> &'static str {
         // A directory: the moved entry and every cached descendant.  They share
         // the filesystem, so dropping its level is precise enough.  With one
         // filesystem watched, `cache.clear()` is the same decision.
-        cache.forget_filesystem(fsid);
+        cache.forget_scope(fsid);
         "dropped the filesystem level (the directory and all cached descendants)"
     } else if let Some(handle) = event.self_handle() {
         // A file: exactly one cached path changed.

@@ -16,7 +16,7 @@ use std::hint::black_box;
 use std::os::fd::AsFd;
 
 use fanotify_fid::consts::*;
-use fanotify_fid::handle::{Fsid, HandleCache, Mounts, PathMemo};
+use fanotify_fid::handle::{EventFsid, HandleCache, Mounts, PathMemo};
 use fanotify_fid::resolve::PathResolver;
 use fanotify_fid::response::FanotifyResponse;
 use fanotify_fid::{EventReader, Fanotify, FanotifyError, FdEventReader};
@@ -238,7 +238,7 @@ fn a_store_hit_costs_the_answer_it_returns_and_nothing_else() {
     // to be told one, while `with_path` — the form `resolve_dir` reads through — is
     // the borrow, and appending a name to it costs the joined path and nothing
     // else.
-    let fsid: Fsid = (0x5eed, 1);
+    let fsid = EventFsid::from_raw((0x5eed, 1));
     let handle: Vec<u8> = vec![7; 12];
     let store = HandleCache::new();
     PathMemo::remember(&store, fsid, &handle, std::path::Path::new("/known"));

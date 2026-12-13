@@ -36,8 +36,14 @@ fixed-stride reader parses garbage. This crate reads all three, byte for byte.
   batch that has to move to another thread.
 - Permission answers in all their forms, including the audit record and any record
   type a newer kernel adds — built without a heap buffer.
-- Every errno is the kernel's. Nothing is pre-validated, so a refusal is the
-  kernel's own and says which syscall refused it.
+- Whole-`btrfs` monitoring: a top-level filesystem mark puts its event fsid on
+  every event, and `Mounts::add_for` registers a subvolume mount as answering
+  those events. Resolution checks the `readlink` path against the opened
+  handle, so a handle that cannot be rendered through that mount is
+  `Unidentified` rather than a wrong path.
+- Every syscall errno is the kernel's. Nothing is pre-validated, so a refusal
+  is the kernel's own and says which syscall refused it; resolution adds a
+  structured `ResolveError` for the cases no single errno can distinguish.
 - No hidden state: no table of marked paths, no eviction policy, no silent
   re-scan. Marks live in the kernel; caches are yours.
 

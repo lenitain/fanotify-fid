@@ -1216,7 +1216,10 @@ mod tests {
             let events = reader.read().expect("read the first event");
             assert_eq!(events.len(), 1);
             assert_eq!(events[0].mask(), FAN_CREATE);
-            assert_eq!(events[0].fsid(), Some((7, 42)));
+            assert_eq!(
+                events[0].fsid(),
+                Some(crate::handle::EventFsid::from_raw((7, 42)))
+            );
             assert_eq!(events[0].dfid_name_raw(), b"hello");
             assert_eq!(events[0].dfid_name_str(), Some("hello"));
         }

@@ -220,7 +220,11 @@ fn describe_mark(code: i32) -> Cow<'static, str> {
             Cow::Borrowed("Mark limit reached (8192 per group; FAN_UNLIMITED_MARKS lifts it)")
         }
         libc::ENODEV => Cow::Borrowed("The filesystem does not support fsid"),
-        libc::EXDEV => Cow::Borrowed("The path crosses into a filesystem with a different fsid"),
+        libc::EXDEV => Cow::Borrowed(
+            "The path's fsid does not fit this mark type.  On btrfs a filesystem mark must be \
+             anchored on the top-level subvolume (subvolid 5); an ordinary subvolume mount has \
+             a different fsid and is refused",
+        ),
         libc::ENOMEM => Cow::Borrowed("Out of memory"),
         libc::ENOSYS => Cow::Borrowed("This kernel does not implement fanotify_mark"),
         _ => Cow::Owned(format!(

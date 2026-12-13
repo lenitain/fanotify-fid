@@ -546,16 +546,17 @@ mod the_prelude_covers_the_ordinary_path {
     #[test]
     fn the_resolver_and_its_store_are_reachable_through_the_prelude() {
         let store = HandleCache::new();
+        let fsid = EventFsid::from_raw((1, 2));
         PathMemo::remember(
             &store,
-            (1, 2),
+            fsid,
             &[0u8; 12],
             &std::path::PathBuf::from("/via/store"),
         );
 
         let mounts = Mounts::new();
         let mut resolver = PathResolver::new(&store, &mounts);
-        let path = resolver.resolve_handle((1, 2), &[0u8; 12]).unwrap();
+        let path = resolver.resolve_handle(fsid, &[0u8; 12]).unwrap();
         assert_eq!(path, std::path::PathBuf::from("/via/store"));
         let _ = EventResolution::Resolved;
 
@@ -563,13 +564,11 @@ mod the_prelude_covers_the_ordinary_path {
         // EINVAL a malformed handle would earn from `open_by_handle_at`, which is
         // the whole point of the knob.
         resolver.set_syscall_fallback(false);
-        assert_eq!(
-            resolver
-                .resolve_handle((9, 9), &[0u8; 12])
-                .unwrap_err()
-                .raw_os_error(),
-            Some(libc::EXDEV),
-        );
+        let err = resolver
+            .resolve_handle(EventFsid::from_raw((9, 9)), &[0u8; 12])
+            .unwrap_err();
+        assert_eq!(err.kind(), ResolveErrorKind::NoStoreHit);
+        assert_eq!(std::io::Error::from(err).raw_os_error(), Some(libc::EXDEV));
     }
 }
 

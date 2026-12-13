@@ -11,21 +11,29 @@
 //! | [`name_to_handle_at`] | path → handle |
 //! | [`handle_from_fd`] | open descriptor → handle |
 //! | [`open_by_handle_at`] | handle + mount descriptor → open descriptor |
-//! | [`fsid_of_path`] / [`fsid_of_fd`] | path or descriptor → fsid |
+//! | [`statfs_fsid_of_path`] / [`statfs_fsid_of_fd`] | path or descriptor → raw `statfs` fsid |
 //!
-//! # Two facts that decide how you use these
+//! # Three facts that decide how you use these
 //!
 //! **A handle is only meaningful together with its filesystem.**  The bytes
 //! carry no filesystem identity of their own, and unrelated filesystems really
 //! do produce identical bytes for different objects: every filesystem that falls
 //! back to the kernel's synthetic `FILEID_INO64_GEN` encoding (procfs, sysfs,
 //! debugfs, tracefs, bpf, devpts) hands out the same bytes for its root.
-//! [`resolve_file_handle`] therefore takes the fsid as an optional filter —
-//! `Some(fsid)` from the event is the correct answer, and `None` means "try
-//! every mount descriptor", which is what you want only when you have one
-//! filesystem.  [`Mounts`] carries that pairing, and [`PathStore`] is where an
-//! answer, once learned, can be kept — see
+//! [`resolve_file_handle`] therefore takes an event fsid as an optional filter —
+//! [`FidEvent::fsid`](crate::fid::FidEvent::fsid) is the correct answer, and
+//! `None` means "try every mount descriptor", which is what you want only when
+//! you have one filesystem.  [`Mounts`] carries that pairing, and [`PathStore`]
+//! is where an answer, once learned, can be kept — see
 //! [`PathResolver`](crate::resolve::PathResolver) for the two used together.
+//!
+//! **The event's fsid is the mark's, not the descriptor's.**  A mark caches the
+//! `statfs` answer of the object it was placed on, and every event it raises
+//! carries that value ([`EventFsid`]).  On most filesystems a descriptor on the
+//! same filesystem reports the same value; on `btrfs` a subvolume mount reports
+//! its subvolume's fsid while a top-level filesystem mark carries the top-level
+//! fsid.  [`Mounts::add_for`] is how the caller tells the resolver that a
+//! descriptor answers events carrying a different `statfs` value.
 //!
 //! **Opening by handle needs `CAP_DAC_READ_SEARCH`**, which an unprivileged
 //! process can never hold: the call bypasses path permissions by design, so the
@@ -37,19 +45,28 @@
 //! [`handle_from_fd`] about directories it can already open, never has to call
 //! [`open_by_handle_at`].
 //!
-//! # Paths from handles are best-effort, and cannot be otherwise
+//! # Paths from handles are checked, and still describe a moment
 //!
 //! The only way to turn an open descriptor back into a path is
 //! `readlink("/proc/self/fd/N")`, which is what [`resolve_file_handle`] does.
-//! Two consequences follow, and neither has a workaround:
+//! The answer is then compared with the opened descriptor's `fstat` identity,
+//! so a disconnected `btrfs` path — often `/` — is reported as
+//! [`ResolveError::Unidentified`] instead of being returned as a path to the
+//! wrong object.
+//!
+//! Two facts remain, and neither has a workaround:
 //!
 //! * On a busy filesystem the object may be renamed between the open and the
-//!   `readlink`, so the answer describes a moment, not an invariant.
+//!   `readlink`, so the answer describes a moment, not an invariant.  The
+//!   identity check can fail for that reason and report the path as
+//!   unidentified; it never turns a wrong path into a right one.
 //! * `/proc` appends `" (deleted)"` to the link target of an unlinked object —
 //!   and a file may legitimately *be* named `foo (deleted)`, in which case the
 //!   marker is doubled and stripping it once names a different, possibly
 //!   existing, file.  Nothing in the string distinguishes the two, so this
-//!   module does not guess: it returns exactly what `/proc` reported.
+//!   module does not guess: it returns exactly what `/proc` reported.  A path
+//!   carrying the marker cannot be checked with `stat`, so it is returned
+//!   unverified.
 
 use std::ffi::CString;
 use std::fs;
@@ -60,19 +77,99 @@ use std::path::{Path, PathBuf};
 use crate::consts::{AT_EMPTY_PATH, AT_HANDLE_FID, MAX_HANDLE_SZ};
 use crate::sys::errno;
 
-/// A filesystem id, as a FID info record reports it: the two `int`s of
-/// `statfs(2)`'s `f_fsid`.
+/// The two `int`s of `statfs(2)`'s `f_fsid`, as the wire format carries them.
 ///
-/// It is the crate's answer to "which filesystem is this handle's", and it is
-/// what [`PathStore`] keys on and what [`Mounts`] filters by.  **No value is
-/// reserved**: `(0, 0)` is a filesystem that reports zero, not a missing one.
-/// Some filesystems do report zero — `fanotify(7)` names `fuse(4)` — and for
-/// those the kernel itself offers no way to tell two instances apart, so a store
-/// keyed on this pair cannot either.  The rule that decides whether a descriptor
-/// may be tried for a handle is the one [`resolve_file_handle_in`] documents; its
-/// cost is one descriptor too many tried, never a wrong path.  See
-/// [`PathStore`] for the consequence to a cache.
+/// This is the raw value.  `statfs` reports it for a path or descriptor, and a
+/// FID record carries it for an event.  The two are not always the same fact:
+/// on `btrfs`, `statfs` answers differently for each subvolume, while a
+/// filesystem mark on the top level puts the top-level value on every event it
+/// raises.  [`EventFsid`] is the value a mark caches and an event carries;
+/// [`statfs_fsid_of_path`] and [`statfs_fsid_of_fd`] report the raw `statfs`
+/// answer.
+///
+/// **No value is reserved**: `(0, 0)` is a filesystem that reports zero, not a
+/// missing one.  Some filesystems do report zero — `fanotify(7)` names
+/// `fuse(4)` — and for those the kernel itself offers no way to tell two
+/// instances apart, so a store keyed on this value cannot either.
 pub type Fsid = (i32, i32);
+
+/// The fsid a mark caches when it is created and every FID event it raises
+/// carries.
+///
+/// This is the identity [`Mounts`] filters by and [`PathStore`] keys on.  The
+/// kernel takes it from `statfs(2)` on the marked object at mark time
+/// (`fanotify_set_mark_fsid`), then copies it onto each event
+/// (`fanotify_get_fsid`).  The value is therefore a property of the **mark**,
+/// not of a descriptor the caller resolves through.
+///
+/// # It is not always a descriptor's `statfs` answer
+///
+/// On most filesystems the value is stable for the whole filesystem, and
+/// [`statfs_fsid_of_fd`] on a descriptor on that filesystem reports the same
+/// value.  `btrfs` is different: `statfs` XORs the subvolume's root id into the
+/// low word, so each subvolume answers with its own fsid.  A filesystem mark is
+/// accepted only on the top-level subvolume, and its events carry that
+/// top-level fsid; a descriptor on a subvolume mount reports the subvolume's.
+/// Register that descriptor with [`Mounts::add_for`] and this event fsid, not
+/// with the descriptor's own `statfs` answer.
+///
+/// # Weak and strong
+///
+/// The kernel calls an fsid that is not stable across the whole filesystem
+/// *weak*, and permits a weak fsid only on an inode mark.  A filesystem mark
+/// must be strong.  The weak flag is not part of the wire format and userspace
+/// cannot read it; this type carries the value only.  The mark type tells the
+/// caller which scope the value has.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct EventFsid(Fsid);
+
+impl EventFsid {
+    /// The fsid a mark placed at `path` carries.
+    ///
+    /// This is `statfs(path).f_fsid`, exactly what the kernel caches on the
+    /// mark.  Call it with the same path passed to `fanotify_mark`: for a
+    /// `btrfs` filesystem mark that path is on the top-level subvolume, and for
+    /// an inode mark on a subvolume it is that subvolume.
+    ///
+    /// # Errors
+    ///
+    /// As [`statfs_fsid_of_path`].
+    pub fn of_marked_path<P: AsRef<Path> + ?Sized>(path: &P) -> io::Result<Self> {
+        statfs_fsid_of_path(path).map(Self)
+    }
+
+    /// The fsid a mark placed on `fd` carries.
+    ///
+    /// # Errors
+    ///
+    /// As [`statfs_fsid_of_fd`].
+    pub fn of_marked_fd<Fd: AsFd>(fd: Fd) -> io::Result<Self> {
+        statfs_fsid_of_fd(fd).map(Self)
+    }
+
+    /// Wrap a raw value that is known to have come from a mark or an event.
+    ///
+    /// Prefer [`of_marked_path`](Self::of_marked_path),
+    /// [`of_marked_fd`](Self::of_marked_fd), or
+    /// [`FidEvent::fsid`](crate::fid::FidEvent::fsid).  A value obtained from
+    /// [`statfs_fsid_of_fd`] describes the descriptor's own `statfs` answer and
+    /// is the event fsid only when the descriptor is the mark anchor (or the
+    /// filesystem reports one fsid for all of it).
+    pub const fn from_raw(raw: Fsid) -> Self {
+        Self(raw)
+    }
+
+    /// The raw `(i32, i32)` value.
+    pub const fn raw(self) -> Fsid {
+        self.0
+    }
+}
+
+impl std::fmt::Display for EventFsid {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:08x}:{:08x}", self.0.0 as u32, self.0.1 as u32)
+    }
+}
 
 /// A raw file handle: the bytes of `struct file_handle`, header included.
 ///
@@ -216,16 +313,21 @@ const _: () = assert!(
 ///
 /// # The key is the pair
 ///
-/// The key is the **pair** of fsid and handle, not the handle alone: handle
-/// bytes are only meaningful together with their filesystem.  Two filesystems
-/// that both fall back to the kernel's synthetic `FILEID_INO64_GEN` encoding
-/// (procfs, sysfs, tracefs, …) hand out identical bytes for their roots, so a
-/// store keyed on bytes alone answers with another filesystem's path.
+/// The key is the **pair** of event fsid and handle, not the handle alone:
+/// handle bytes are only meaningful within the event-fsid scope that produced
+/// them.  Two filesystems that both fall back to the kernel's synthetic
+/// `FILEID_INO64_GEN` encoding (procfs, sysfs, tracefs, …) hand out identical
+/// bytes for their roots, so a store keyed on bytes alone answers with another
+/// filesystem's path.
+///
+/// On `btrfs` the scope is the mark's, not the descriptor's: a filesystem mark
+/// on the top level puts the same event fsid on events from every subvolume, so
+/// one scope holds handles whose embedded root ids still distinguish objects.
 ///
 /// # The pair is only as good as the fsid
 ///
 /// The key above is what makes one handle resolve to one answer **across
-/// filesystems**, and it holds except where the kernel's fsid stops
+/// event-fsid scopes**, and it holds except where the kernel's fsid stops
 /// distinguishing them: a filesystem that reports `f_fsid` zero — `fuse(4)` is
 /// the documented case — is one `(0, 0)` to this key no matter how many instances
 /// are mounted.  Two such filesystems watched through one group then share a
@@ -250,14 +352,24 @@ pub trait PathStore {
     /// copy to keep.
     ///
     /// `f` runs at most once.
-    fn with_path<R>(&self, fsid: Fsid, handle: &[u8], f: impl FnOnce(&Path) -> R) -> Option<R>;
+    fn with_path<R>(
+        &self,
+        event_fsid: EventFsid,
+        handle: &[u8],
+        f: impl FnOnce(&Path) -> R,
+    ) -> Option<R>;
 }
 
 /// A [`PathStore`] is a `PathStore`, so a resolver generic over `&C` and one
 /// generic over `&&C` are the same call.
 impl<T: PathStore + ?Sized> PathStore for &T {
-    fn with_path<R>(&self, fsid: Fsid, handle: &[u8], f: impl FnOnce(&Path) -> R) -> Option<R> {
-        (**self).with_path(fsid, handle, f)
+    fn with_path<R>(
+        &self,
+        event_fsid: EventFsid,
+        handle: &[u8],
+        f: impl FnOnce(&Path) -> R,
+    ) -> Option<R> {
+        (**self).with_path(event_fsid, handle, f)
     }
 }
 /// Recording what a resolution learned.
@@ -310,7 +422,7 @@ pub trait PathMemo: PathStore {
     /// Borrowed rather than owned so that a store which cannot take ownership —
     /// a persisted log, a shared structure, anything that has to copy anyway —
     /// is not forced to allocate first.  A store that can keep the path copies it.
-    fn remember(&self, fsid: Fsid, handle: &[u8], path: &Path);
+    fn remember(&self, event_fsid: EventFsid, handle: &[u8], path: &Path);
 
     /// Drop what is known about this handle, so the next lookup asks the
     /// filesystem again.
@@ -326,22 +438,22 @@ pub trait PathMemo: PathStore {
     /// This forgets exactly one handle.  When the renamed object is a
     /// directory, every cached path below it belongs to a different handle and
     /// stays, and a flat store cannot find those entries.  Drop the level
-    /// instead — [`HandleCache::clear`] for one filesystem,
-    /// [`HandleCache::forget_filesystem`] for several — or let a TTL/bounded
+    /// instead — [`HandleCache::clear`] for one scope,
+    /// [`HandleCache::forget_scope`] for several — or let a TTL/bounded
     /// store expire it.  The [notes on renames](crate::resolve) explain why
     /// forgetting only the moved handle can leave the store contradicting
     /// itself.
-    fn forget(&self, fsid: Fsid, handle: &[u8]);
+    fn forget(&self, event_fsid: EventFsid, handle: &[u8]);
 }
 
 /// The store this crate uses when the caller has no reason to choose one.
 ///
 /// Two levels of [`HashMap`](std::collections::HashMap) — the outer keyed by
-/// fsid, the inner by handle bytes — which is what makes a lookup take the
+/// event fsid, the inner by handle bytes — which is what makes a lookup take the
 /// caller's `&[u8]` **without copying it**.  A single map over an
-/// `(Fsid, FileHandle)` key cannot do that: `HashMap::get` needs one borrowed
-/// form of the key, and no tuple of `(Fsid, &[u8])` hashes like
-/// `(Fsid, Vec<u8>)` does, so the lookup would have to build the owned key first
+/// `(EventFsid, FileHandle)` key cannot do that: `HashMap::get` needs one borrowed
+/// form of the key, and no tuple of `(EventFsid, &[u8])` hashes like
+/// `(EventFsid, Vec<u8>)` does, so the lookup would have to build the owned key first
 /// — an allocation and a `memcpy` per hit.  Splitting the levels is what lets the
 /// inner map borrow: `Vec<u8>: Borrow<[u8]>` is exactly the relation
 /// `HashMap::get` is written for.  That is also why this store can offer
@@ -365,11 +477,11 @@ pub trait PathMemo: PathStore {
 /// [`RwLock`]: std::sync::RwLock
 #[derive(Debug, Default)]
 pub struct HandleCache {
-    /// Handles are only meaningful within their filesystem, so the split by
+    /// Handles are only meaningful within one event-fsid scope, so the split by
     /// fsid is the same fact the key was expressing — as a level instead of as a
     /// tuple.
-    by_filesystem: std::sync::RwLock<
-        std::collections::HashMap<Fsid, std::collections::HashMap<FileHandle, PathBuf>>,
+    by_event_fsid: std::sync::RwLock<
+        std::collections::HashMap<EventFsid, std::collections::HashMap<FileHandle, PathBuf>>,
     >,
 }
 
@@ -382,7 +494,7 @@ impl Clone for HandleCache {
     /// learns anything.
     fn clone(&self) -> Self {
         Self {
-            by_filesystem: std::sync::RwLock::new(self.snapshot()),
+            by_event_fsid: std::sync::RwLock::new(self.snapshot()),
         }
     }
 }
@@ -399,14 +511,14 @@ impl HandleCache {
     /// expensive thing has a name.
     fn snapshot(
         &self,
-    ) -> std::collections::HashMap<Fsid, std::collections::HashMap<FileHandle, PathBuf>> {
-        self.by_filesystem
+    ) -> std::collections::HashMap<EventFsid, std::collections::HashMap<FileHandle, PathBuf>> {
+        self.by_event_fsid
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
 
-    /// How many handles are known, across every filesystem.
+    /// How many handles are known, across every event-fsid scope.
     pub fn len(&self) -> usize {
         self.read()
             .values()
@@ -422,8 +534,8 @@ impl HandleCache {
             .all(std::collections::HashMap::is_empty)
     }
 
-    /// How many filesystems have at least one handle recorded.
-    pub fn filesystems(&self) -> usize {
+    /// How many event-fsid scopes have at least one handle recorded.
+    pub fn scopes(&self) -> usize {
         self.read().len()
     }
 
@@ -433,31 +545,31 @@ impl HandleCache {
         &self,
     ) -> std::sync::RwLockReadGuard<
         '_,
-        std::collections::HashMap<Fsid, std::collections::HashMap<FileHandle, PathBuf>>,
+        std::collections::HashMap<EventFsid, std::collections::HashMap<FileHandle, PathBuf>>,
     > {
-        self.by_filesystem
+        self.by_event_fsid
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Forget every handle of one filesystem, the way
+    /// Forget every handle of one event-fsid scope, the way
     /// [`forget`](PathMemo::forget) forgets one.
     ///
     /// What a caller does after unmounting: the level goes away whole, which
     /// takes its handles' allocations with it.
     ///
     /// Also the safe invalidation after a **directory rename** when several
-    /// filesystems are watched: the moved directory and every cached descendant
-    /// are on one filesystem, so dropping that level is enough, and the other
+    /// scopes are watched: the moved directory and every cached descendant are
+    /// in one event-fsid scope, so dropping that level is enough, and the other
     /// levels keep what they know.  See the [notes on renames](crate::resolve).
-    pub fn forget_filesystem(&self, fsid: Fsid) {
-        self.write().remove(&fsid);
+    pub fn forget_scope(&self, event_fsid: EventFsid) {
+        self.write().remove(&event_fsid);
     }
 
     /// Drop everything, keeping the outer level's allocation for reuse.
     ///
     /// The coarse invalidation a directory rename calls for when this store
-    /// watches one filesystem; [`forget_filesystem`](Self::forget_filesystem) is
+    /// watches one scope; [`forget_scope`](Self::forget_scope) is
     /// the selective form for several.  See the [notes on
     /// renames](crate::resolve).
     pub fn clear(&self) {
@@ -471,13 +583,13 @@ impl HandleCache {
     /// a reader resolves into it should not hold that guard.  A snapshot is the
     /// honest shape for "tell me everything", and it is not the hot path —
     /// [`path_of`](Self::path_of) is.
-    pub fn entries(&self) -> Vec<(Fsid, FileHandle, PathBuf)> {
+    pub fn entries(&self) -> Vec<(EventFsid, FileHandle, PathBuf)> {
         self.read()
             .iter()
-            .flat_map(|(fsid, handles)| {
+            .flat_map(|(event_fsid, handles)| {
                 handles
                     .iter()
-                    .map(move |(h, p)| (*fsid, h.clone(), p.clone()))
+                    .map(move |(h, p)| (*event_fsid, h.clone(), p.clone()))
             })
             .collect()
     }
@@ -488,8 +600,13 @@ impl HandleCache {
     /// The same operation as [`PathStore::with_path`], in its inherent form, so
     /// that a caller holding a `HandleCache` names the map lookup directly
     /// instead of going through the trait.
-    pub fn with_path<R>(&self, fsid: Fsid, handle: &[u8], f: impl FnOnce(&Path) -> R) -> Option<R> {
-        <Self as PathStore>::with_path(self, fsid, handle, f)
+    pub fn with_path<R>(
+        &self,
+        event_fsid: EventFsid,
+        handle: &[u8],
+        f: impl FnOnce(&Path) -> R,
+    ) -> Option<R> {
+        <Self as PathStore>::with_path(self, event_fsid, handle, f)
     }
 
     /// The path known for this handle, **owned**.
@@ -498,53 +615,58 @@ impl HandleCache {
     /// through [`with_path`](Self::with_path), which appends a name without
     /// copying the directory half first — so the copy here is paid only when a
     /// path really is being kept.
-    pub fn path_of(&self, fsid: Fsid, handle: &[u8]) -> Option<PathBuf> {
-        self.with_path(fsid, handle, Path::to_path_buf)
+    pub fn path_of(&self, event_fsid: EventFsid, handle: &[u8]) -> Option<PathBuf> {
+        self.with_path(event_fsid, handle, Path::to_path_buf)
     }
 
     fn write(
         &self,
     ) -> std::sync::RwLockWriteGuard<
         '_,
-        std::collections::HashMap<Fsid, std::collections::HashMap<FileHandle, PathBuf>>,
+        std::collections::HashMap<EventFsid, std::collections::HashMap<FileHandle, PathBuf>>,
     > {
-        self.by_filesystem
+        self.by_event_fsid
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
 impl PathStore for HandleCache {
-    fn with_path<R>(&self, fsid: Fsid, handle: &[u8], f: impl FnOnce(&Path) -> R) -> Option<R> {
+    fn with_path<R>(
+        &self,
+        event_fsid: EventFsid,
+        handle: &[u8],
+        f: impl FnOnce(&Path) -> R,
+    ) -> Option<R> {
         // The guard lives for the call, and the borrow `f` receives lives inside
         // it.  Nothing is copied and nothing is leaked: this is the whole reason
         // the trait takes a closure.
         let guard = self.read();
-        let path = guard.get(&fsid)?.get(handle)?;
+        let path = guard.get(&event_fsid)?.get(handle)?;
         Some(f(path))
     }
 }
 
 impl PathMemo for HandleCache {
-    fn remember(&self, fsid: Fsid, handle: &[u8], path: &Path) {
+    fn remember(&self, event_fsid: EventFsid, handle: &[u8], path: &Path) {
         // The store owns its path, so this is where the copy happens: one
         // allocation per handle learned, which is the miss's whole cost on top of
         // the syscall it just spent.
         self.write()
-            .entry(fsid)
+            .entry(event_fsid)
             .or_default()
             .insert(handle.to_vec(), path.to_path_buf());
     }
 
-    fn forget(&self, fsid: Fsid, handle: &[u8]) {
+    fn forget(&self, event_fsid: EventFsid, handle: &[u8]) {
         let mut map = self.write();
-        if let Some(handles) = map.get_mut(&fsid) {
+        if let Some(handles) = map.get_mut(&event_fsid) {
             handles.remove(handle);
-            // A filesystem with no handles left is a level with nothing in it;
+            // A scope with no handles left is a level with nothing in it;
             // dropping it here keeps a long run's outer level proportional to
-            // the filesystems still in use rather than to every one ever seen.
+            // the scopes still in use rather than to every one ever seen.
             if handles.is_empty() {
-                map.remove(&fsid);
+                map.remove(&event_fsid);
             }
         }
     }
@@ -564,7 +686,12 @@ pub struct NoCache;
 impl PathStore for NoCache {
     /// Nothing is ever known, so this is the one store whose lookup cannot
     /// answer, and `f` never runs.
-    fn with_path<R>(&self, _fsid: Fsid, _handle: &[u8], _f: impl FnOnce(&Path) -> R) -> Option<R> {
+    fn with_path<R>(
+        &self,
+        _fsid: EventFsid,
+        _handle: &[u8],
+        _f: impl FnOnce(&Path) -> R,
+    ) -> Option<R> {
         None
     }
 }
@@ -741,16 +868,18 @@ pub fn open_by_handle_at<Fd: AsFd>(mount_fd: Fd, handle: &[u8]) -> io::Result<Ow
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-/// The filesystem id of a path, as a FID record would report it.
+/// The `statfs` fsid of a path.
 ///
-/// This is `statfs(path).f_fsid`.  Use it to recognise which of your mount
-/// descriptors belongs to an event, since that is what decides whether a handle
-/// may be opened against it.
+/// This is `statfs(path).f_fsid`, the raw answer for that path.  On `btrfs` it
+/// is the path's subvolume fsid, which is not the fsid a top-level filesystem
+/// mark puts on its events.  Use [`EventFsid::of_marked_path`] when the value
+/// means "the fsid the mark carries"; use this function when it means "what
+/// `statfs` reports for this path".
 ///
 /// # Errors
 ///
 /// `ENOENT` if the path does not exist, `EACCES` if it cannot be reached.
-pub fn fsid_of_path<P: AsRef<Path> + ?Sized>(path: &P) -> io::Result<Fsid> {
+pub fn statfs_fsid_of_path<P: AsRef<Path> + ?Sized>(path: &P) -> io::Result<Fsid> {
     let c_path = c_path(path.as_ref())?;
     // SAFETY: `statfs` fills a struct this process owns, and `c_path` is a
     // NUL-terminated string alive for the call.
@@ -763,11 +892,13 @@ pub fn fsid_of_path<P: AsRef<Path> + ?Sized>(path: &P) -> io::Result<Fsid> {
     Ok(fsid_of_statfs(&st))
 }
 
-/// The filesystem id of an open descriptor.
+/// The `statfs` fsid of an open descriptor.
 ///
-/// Cheaper than [`fsid_of_path`] when a descriptor is already held, and it
-/// cannot be raced by a path change.
-pub fn fsid_of_fd<Fd: AsFd>(fd: Fd) -> io::Result<Fsid> {
+/// Cheaper than [`statfs_fsid_of_path`] when a descriptor is already held, and
+/// it cannot be raced by a path change.  As with that function, the value is
+/// the descriptor's own `statfs` answer; on `btrfs` a subvolume mount answers
+/// with the subvolume's fsid.
+pub fn statfs_fsid_of_fd<Fd: AsFd>(fd: Fd) -> io::Result<Fsid> {
     // SAFETY: `fstatfs` fills a struct this process owns.
     let mut st: libc::statfs = unsafe { std::mem::zeroed() };
     // SAFETY: as above; the return value is checked before `st` is read.
@@ -792,122 +923,314 @@ fn fsid_of_statfs(st: &libc::statfs) -> Fsid {
 
 /// Turn a handle into a path, by opening it and reading `/proc/self/fd`.
 ///
-/// `fsid` filters the candidate mount descriptors: only those on that
-/// filesystem are tried.  Pass the fsid the event reported.  `None` means "this
-/// handle may be on any filesystem you gave me a descriptor for", which is only
-/// sound when every descriptor belongs to one filesystem — otherwise the same
-/// bytes can resolve to a *different, existing* file on another one.
+/// `event_fsid` filters the candidate mount descriptors: only those registered
+/// for that event fsid are tried.  Pass the fsid the event reported.  `None`
+/// means "this handle may be on any filesystem you gave me a descriptor for",
+/// which is only sound when every descriptor belongs to one filesystem —
+/// otherwise the same bytes can resolve to a *different, existing* file on
+/// another one.
 ///
-/// Which filesystem each descriptor is on has to be **asked of the kernel**
-/// ([`fsid_of_fd`]) — a descriptor the caller supplies carries no such fact — and
-/// a descriptor whose fsid cannot be read is tried anyway: not knowing is not
-/// evidence of a mismatch.  That probe runs **once per descriptor per call**,
-/// because a bare `&[OwnedFd]` carries no fsid to remember.  [`Mounts`] exists to
-/// learn each fsid once instead, and [`Mounts::candidates`] hands the pair to
-/// [`resolve_file_handle_in`], which is this function without the repeated
-/// `fstatfs`.  Use this one when the descriptors are a local slice built for one
-/// call; use that one for anything that resolves more than one handle.
+/// Each descriptor's `fstatfs` answer is probed and used as its event-fsid
+/// claim; a failed probe becomes no claim and matches every event.  That is right for a normal filesystem, and for a `btrfs` inode mark
+/// on the same subvolume as the descriptor.  A `btrfs` filesystem mark on the
+/// top level puts the top-level fsid on every event; a descriptor on a
+/// subvolume mount carries a different `statfs` answer, so use [`Mounts`] with
+/// [`Mounts::add_for`] and [`Mounts::candidates`] instead of this function.
 ///
 /// # Errors
 ///
-/// The errno of the last attempt on a matching filesystem: `EPERM` without
-/// `CAP_DAC_READ_SEARCH`, `ESTALE` if the object is gone.  `EXDEV` when no
-/// descriptor was on `fsid` at all — a caller mistake, not a property of the
-/// handle.  `EINVAL` if `mount_fds` is empty or the handle is malformed.
+/// A [`ResolveError`] rather than a bare errno: [`ResolveError::NoCandidate`]
+/// when no descriptor was registered for that event fsid, and
+/// [`ResolveError::Attempts`] when candidates were tried and failed.  The last
+/// error of a failed attempt is preserved.  A path that opens but does not
+/// identify the opened object is [`ResolveError::Unidentified`].
 ///
-/// # The path is best-effort
+/// [`ResolveError`] converts to an [`io::Error`] with the closest errno for
+/// callers that only want the old shape.
 ///
-/// See the module docs: the answer comes from `/proc/self/fd` after the open, so
-/// it is the path *at that moment*, and an unlinked object keeps its
-/// `" (deleted)"` marker rather than being guessed at.
+/// # The path is checked
+///
+/// The answer comes from `/proc/self/fd` after the open, and is then compared
+/// with the opened descriptor's `fstat` identity.  A path that does not name
+/// the opened object is skipped, so a disconnected `btrfs` handle cannot be
+/// reported as `/`.  An unlinked object keeps its `" (deleted)"` marker and is
+/// reported raw, because there is no name left to stat.
 pub fn resolve_file_handle(
     mount_fds: &[OwnedFd],
-    fsid: Option<Fsid>,
+    event_fsid: Option<EventFsid>,
     handle: &[u8],
-) -> io::Result<PathBuf> {
-    if mount_fds.is_empty() {
-        return Err(io::Error::from_raw_os_error(libc::EINVAL));
-    }
+) -> Result<PathBuf, ResolveError> {
     // Probed here because a bare `&[OwnedFd]` carries no fsid — the kernel has
     // to be asked, once per descriptor per call.  No collection: the candidates
     // are taken as an iterator, so the probe is consumed as it is walked.
     resolve_file_handle_in(
         mount_fds.iter().map(|fd| Candidate {
             fd: fd.as_fd(),
-            fsid: fsid_of_fd(fd).ok(),
+            event_fsid: statfs_fsid_of_fd(fd).ok().map(EventFsid::from_raw),
         }),
-        fsid,
+        event_fsid,
         handle,
     )
 }
 
-/// One descriptor a handle may be opened against, with what is known about the
-/// filesystem it is on.
+/// One descriptor a handle may be opened against, with the event fsid it
+/// answers for.
 ///
 /// What [`resolve_file_handle_in`] walks, and what [`Mounts::candidates`]
-/// produces: a descriptor paired with the fsid learned for it once, which is what
-/// keeps a resolution from spending an `fstatfs` per call.
+/// produces: a descriptor paired with the identity learned or declared once,
+/// which is what keeps a resolution from spending an `fstatfs` per call.
 ///
-/// The fsid is what makes the filter sound: `open_by_handle_at` on a descriptor
-/// from another filesystem can open the same bytes as a *different, existing*
-/// file, and nothing in the answer says so.  `None` is "no fsid claim" — not
-/// learned, or not asked for ([`Mounts::add_unfiltered`]) — which is not the same
-/// as "does not match": an unknown fsid on either side matches, and
+/// The event fsid is what makes the filter sound: `open_by_handle_at` on a
+/// descriptor from another filesystem can open the same bytes as a *different,
+/// existing* file, and nothing in the answer says so.  `None` is "no fsid
+/// claim" — not learned, or not declared ([`Mounts::add_any`]) — which is not
+/// the same as "does not match": an unknown fsid on either side matches, and
 /// [`resolve_file_handle_in`] states the rule.
 ///
-/// The fields are public so a caller can assemble candidates a [`Mounts`] did not
-/// produce — a descriptor whose fsid it read itself with [`fsid_of_fd`], or a
-/// synthetic one.  A wrong `fsid` is the one way to get the silent mismatch
-/// [`Mounts::add`] exists to prevent, so prefer [`Mounts::add_with_fsid`] unless
-/// the value came from this crate.
+/// The fields are public so a caller can assemble candidates a [`Mounts`] did
+/// not produce.  A value obtained from [`statfs_fsid_of_fd`] is the descriptor's
+/// own `statfs` answer; on `btrfs` a top-level filesystem mark's event fsid is
+/// the top-level value, so prefer [`EventFsid::of_marked_path`] and
+/// [`Mounts::add_for`] when the two differ.
 #[derive(Clone, Copy)]
 pub struct Candidate<'a> {
     /// The mount descriptor that may answer.
     pub fd: BorrowedFd<'a>,
-    /// The filesystem that descriptor is on, when the kernel would say.
-    pub fsid: Option<Fsid>,
+    /// The event fsid this descriptor answers for; `None` matches every one.
+    pub event_fsid: Option<EventFsid>,
 }
 
-/// Whether a descriptor on `known` may be tried for a handle reported on
+/// Whether a descriptor registered for `known` may be tried for an event on
 /// `wanted`.
 ///
 /// An unknown fsid on either side matches: no evidence is not evidence against,
-/// and refusing to try would turn a descriptor whose filesystem could not be
-/// queried into a resolution that never happened.  This is the rule
-/// [`Mounts`] pre-filters by, so the selection it hands over is exactly the
-/// selection this tries — and it is also the rule a deliberately unfiltered
-/// descriptor relies on ([`Mounts::add_unfiltered`]).
+/// and refusing to try would turn a descriptor whose identity could not be
+/// queried into a resolution that never happened.  This is the rule [`Mounts`]
+/// pre-filters by, so the selection it hands over is exactly the selection this
+/// tries — and it is also the rule a deliberately unfiltered descriptor relies
+/// on ([`Mounts::add_any`]).
 ///
 /// # Zero is not an unimplemented fsid
 ///
-/// No value of [`Fsid`] is reserved, so `(0, 0)` is matched like any other: it
-/// means "the filesystem that reports zero", not "no filesystem".  That matters
-/// because filesystems do report zero — `fanotify(7)` says so of `fuse(4)`
-/// explicitly, and adds that when two of them report zero under one group,
-/// **the kernel gives no way to tell them apart**.  Two such mounts therefore
-/// select each other here, which is the one case where the fsid filter cannot do
-/// what it exists for.  It is not a gap in this rule but a limit of the
-/// interface: nothing in the event distinguishes the two, so no rule over the
-/// event's own fields could either.  A caller watching two zero-fsid filesystems
-/// through one group has to keep one [`Mounts`] per filesystem and pass the
-/// right one to the right events.
-fn wanted_filesystem(known: Option<Fsid>, wanted: Option<Fsid>) -> bool {
+/// No value of [`EventFsid`] is reserved, so `(0, 0)` is matched like any other:
+/// it means "the filesystem that reports zero", not "no filesystem".  That
+/// matters because filesystems do report zero — `fanotify(7)` says so of
+/// `fuse(4)` explicitly, and adds that when two of them report zero under one
+/// group, **the kernel gives no way to tell them apart**.  Two such mounts
+/// therefore select each other here, which is the one case where the fsid filter
+/// cannot do what it exists for.  It is not a gap in this rule but a limit of
+/// the interface: nothing in the event distinguishes the two, so no rule over
+/// the event's own fields could either.  A caller watching two zero-fsid
+/// filesystems through one group has to keep one [`Mounts`] per filesystem and
+/// pass the right one to the right events.
+fn wanted_event_fsid(known: Option<EventFsid>, wanted: Option<EventFsid>) -> bool {
     match (wanted, known) {
         (Some(want), Some(on)) => want == on,
         _ => true,
     }
 }
 
-/// [`resolve_file_handle`]'s implementation, over descriptors whose filesystems
-/// are already known.
+/// Why a handle could not be turned into a path.
+///
+/// The variants keep apart the facts a bare errno collapses: no descriptor was
+/// registered for the event fsid, descriptors were tried and failed, or the
+/// handle opened but the path did not name the opened object.  The last errno
+/// of an attempt is preserved in [`Attempts`](Self::Attempts).
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum ResolveError {
+    /// The store had no answer and the resolver's syscall fallback is off.
+    NoStoreHit {
+        /// The event fsid the handle was looked up under.
+        event_fsid: EventFsid,
+    },
+    /// The handle bytes are not a `struct file_handle`.
+    InvalidHandle,
+    /// The entry name is not one path component.
+    InvalidName,
+    /// No candidate was registered for this event fsid.
+    ///
+    /// `registered` counts every candidate offered to the call.  Zero means no
+    /// descriptor was registered at all; a nonzero value means descriptors are
+    /// registered but none answers for this event fsid.
+    NoCandidate {
+        /// The fsid the event carried, or `None` when the caller did not name
+        /// one.
+        event_fsid: Option<EventFsid>,
+        /// How many candidates the call was offered.
+        registered: usize,
+    },
+    /// Candidates were tried, and every attempt failed.
+    Attempts {
+        /// The fsid the event carried, or `None` when the caller did not name
+        /// one.
+        event_fsid: Option<EventFsid>,
+        /// How many candidates were actually tried.
+        tried: usize,
+        /// The last failure, with the kernel's errno.
+        last: io::Error,
+    },
+    /// A handle opened, but no path identified the opened object.
+    ///
+    /// This is how a disconnected `btrfs` path — often `/` — is kept from
+    /// being returned as a successful answer.
+    Unidentified {
+        /// The fsid the event carried, or `None` when the caller did not name
+        /// one.
+        event_fsid: Option<EventFsid>,
+        /// How many candidates were actually tried.
+        tried: usize,
+        /// The last raw path that failed the check.
+        path: PathBuf,
+    },
+}
+
+impl ResolveError {
+    /// The cheap, allocation-free classification of this error.
+    pub fn kind(&self) -> ResolveErrorKind {
+        match self {
+            Self::NoStoreHit { .. } => ResolveErrorKind::NoStoreHit,
+            Self::InvalidHandle => ResolveErrorKind::InvalidHandle,
+            Self::InvalidName => ResolveErrorKind::InvalidName,
+            Self::NoCandidate { registered, .. } => ResolveErrorKind::NoCandidate {
+                registered: *registered,
+            },
+            Self::Attempts { last, .. } => ResolveErrorKind::Attempts {
+                errno: last.raw_os_error().unwrap_or(libc::EIO),
+            },
+            Self::Unidentified { .. } => ResolveErrorKind::Unidentified,
+        }
+    }
+}
+
+/// The allocation-free classification of a [`ResolveError`].
+///
+/// [`EventResolution::Unresolvable`](crate::resolve::EventResolution::Unresolvable)
+/// carries this value, so a batch can report why an event stayed unresolved
+/// without retaining an owning error per event.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum ResolveErrorKind {
+    /// The store had no answer and syscall fallback is disabled.
+    NoStoreHit,
+    /// The handle bytes are not a `struct file_handle`.
+    InvalidHandle,
+    /// The entry name is not one path component.
+    InvalidName,
+    /// The event named a filesystem but no handle shape was resolvable.
+    NoHandle,
+    /// No candidate was registered for the event fsid.
+    NoCandidate {
+        /// How many candidates the call was offered.
+        registered: usize,
+    },
+    /// Candidates were tried, and every attempt failed.
+    Attempts {
+        /// The last failure's errno.
+        errno: i32,
+    },
+    /// A handle opened, but no path identified the opened object.
+    Unidentified,
+}
+
+impl std::fmt::Display for ResolveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoStoreHit { event_fsid } => write!(
+                f,
+                "the store has no path for this handle under event fsid {event_fsid}, and syscall fallback is disabled"
+            ),
+            Self::InvalidHandle => f.write_str("handle bytes are not a struct file_handle"),
+            Self::InvalidName => f.write_str("entry name must be one path component"),
+            Self::NoCandidate {
+                event_fsid,
+                registered: 0,
+            } => write!(
+                f,
+                "no mount descriptor is registered for {}",
+                EventFsidLabel(*event_fsid)
+            ),
+            Self::NoCandidate {
+                event_fsid,
+                registered,
+            } => write!(
+                f,
+                "{registered} mount descriptor(s) are registered, none for {}",
+                EventFsidLabel(*event_fsid)
+            ),
+            Self::Attempts {
+                event_fsid,
+                tried,
+                last,
+            } => write!(
+                f,
+                "{tried} candidate mount(s) were tried for {}; last error: {last}",
+                EventFsidLabel(*event_fsid)
+            ),
+            Self::Unidentified {
+                event_fsid,
+                tried,
+                path,
+            } => write!(
+                f,
+                "the handle opened through {tried} candidate(s) for {}, but {path:?} does not identify the opened object",
+                EventFsidLabel(*event_fsid)
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ResolveError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Attempts { last, .. } => Some(last),
+            _ => None,
+        }
+    }
+}
+
+impl From<ResolveError> for io::Error {
+    fn from(error: ResolveError) -> Self {
+        match error {
+            ResolveError::NoStoreHit { .. } | ResolveError::NoCandidate { .. } => {
+                io::Error::from_raw_os_error(libc::EXDEV)
+            }
+            ResolveError::InvalidHandle => io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "handle must be a struct file_handle: an 8-byte header plus at most MAX_HANDLE_SZ bytes",
+            ),
+            ResolveError::InvalidName => io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "entry name must be one path component",
+            ),
+            ResolveError::Attempts { last, .. } => last,
+            ResolveError::Unidentified { .. } => io::Error::from_raw_os_error(libc::EIO),
+        }
+    }
+}
+
+/// Formats the optional event fsid used in error messages.
+struct EventFsidLabel(Option<EventFsid>);
+
+impl std::fmt::Display for EventFsidLabel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Some(fsid) => write!(f, "event fsid {fsid}"),
+            None => f.write_str("the event fsid"),
+        }
+    }
+}
+
+/// [`resolve_file_handle`]'s implementation, over descriptors whose event-fsid
+/// claims are already known.
 ///
 /// `resolve_file_handle` accepts a bare `&[OwnedFd]`, which carries no fsid, so
-/// it has to ask the kernel ([`fsid_of_fd`]) for each one **on every call** — one
-/// `fstatfs` per descriptor per resolution.  That probe is a property of the
-/// descriptor, not of any one call, which is exactly the fact [`Mounts`] exists
-/// to learn once.  This is that function's other half: call it with
-/// [`Mounts::candidates`] and the filter costs nothing, because the fsids were
-/// read when the descriptors were added.
+/// it has to ask the kernel ([`statfs_fsid_of_fd`]) for each one **on every
+/// call** — one `fstatfs` per descriptor per resolution.  That probe is a
+/// property of the descriptor, not of any one call, which is exactly the fact
+/// [`Mounts`] exists to learn once.  This is that function's other half: call it
+/// with [`Mounts::candidates`] and the filter costs nothing, because the claims
+/// were recorded when the descriptors were added.
 ///
 /// Prefer it over [`resolve_file_handle`] whenever the descriptors outlive the
 /// call — an event loop, a worker thread, anything resolving more than one
@@ -916,28 +1239,28 @@ fn wanted_filesystem(known: Option<Fsid>, wanted: Option<Fsid>) -> bool {
 ///
 /// # Errors
 ///
-/// As [`resolve_file_handle`]: the errno of the last attempt on a matching
-/// filesystem (`EPERM` without `CAP_DAC_READ_SEARCH`, `ESTALE` if the object is
-/// gone), `EINVAL` for a malformed handle, and `EXDEV` when nothing was tried —
-/// an empty selection, or one whose descriptors are all on other filesystems.
-/// `EXDEV` is about the selection rather than the handle: it says the caller
-/// registered no descriptor that could answer, which is why it is not folded
-/// into the last attempt's errno.
+/// [`ResolveError::NoCandidate`] when no candidate answers for the event fsid,
+/// [`ResolveError::Attempts`] when candidates were tried and failed, and
+/// [`ResolveError::Unidentified`] when a handle opened but no path named the
+/// opened object.  A malformed handle is [`ResolveError::InvalidHandle`].
+/// Converting the error to [`io::Error`] keeps `EXDEV` for the selection
+/// failures, the last attempt's errno for [`ResolveError::Attempts`], and maps
+/// [`ResolveError::Unidentified`] to `EIO`.
 ///
-/// One filesystem can make that answer wrong: `btrfs` reports a different fsid
-/// per subvolume, so a descriptor added from one subvolume is filtered out for an
-/// event from another and the selection looks empty.  The descriptor was never
-/// tried yet it is the caller's; [`Mounts::add_unfiltered`] is how a caller says
-/// so.
+/// # The path is checked
 ///
-/// # The path is best-effort
-///
-/// As [`resolve_file_handle`]: it comes from `/proc/self/fd` after the open, so
-/// it is the path *at that moment*, and an unlinked object keeps its
-/// `" (deleted)"` marker rather than being guessed at.
+/// The raw `readlink` answer is compared with the opened descriptor's `fstat`
+/// identity.  A path that does not name that object is skipped; if no candidate
+/// yields an identifying path, the last one is reported as
+/// [`ResolveError::Unidentified`].  An unlinked object keeps its
+/// `" (deleted)"` marker and is reported raw, because no name is left to stat.
+/// The check proves the path names the opened object; the event-fsid filter is
+/// what proves that object is the event's.
 ///
 /// ```
-/// use fanotify_fid::handle::{Mounts, resolve_file_handle_in};
+/// use fanotify_fid::handle::{
+///     EventFsid, Mounts, ResolveError, ResolveErrorKind, resolve_file_handle_in,
+/// };
 ///
 /// let dir = std::fs::File::open("/tmp")?;
 /// let mounts = Mounts::new().with_fd(&dir)?;
@@ -945,53 +1268,86 @@ fn wanted_filesystem(known: Option<Fsid>, wanted: Option<Fsid>) -> bool {
 /// // A byte string that is not a handle: the shape is checked before any
 /// // descriptor is used, so this answers without touching the filesystem.
 /// let err = resolve_file_handle_in(mounts.candidates(), None, b"short").unwrap_err();
-/// assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+/// assert!(matches!(err, ResolveError::InvalidHandle));
 ///
 /// // No descriptor was added for the fsid the caller names, so nothing is
 /// // tried — which is a registration gap, not a property of the handle.
-/// let err = resolve_file_handle_in(mounts.candidates(), Some((0xdead, 1)), &[0u8; 12])
-///     .unwrap_err();
-/// assert_eq!(err.raw_os_error(), Some(libc::EXDEV));
+/// let err = resolve_file_handle_in(
+///     mounts.candidates(),
+///     Some(EventFsid::from_raw((0xdead, 1))),
+///     &[0u8; 12],
+/// )
+/// .unwrap_err();
+/// assert_eq!(
+///     err.kind(),
+///     ResolveErrorKind::NoCandidate { registered: 1 },
+/// );
+/// assert_eq!(
+///     std::io::Error::from(err).raw_os_error(),
+///     Some(libc::EXDEV),
+/// );
 /// # Ok::<(), std::io::Error>(())
 /// ```
 pub fn resolve_file_handle_in<'a, I>(
     candidates: I,
-    fsid: Option<Fsid>,
+    event_fsid: Option<EventFsid>,
     handle: &[u8],
-) -> io::Result<PathBuf>
+) -> Result<PathBuf, ResolveError>
 where
     I: IntoIterator<Item = Candidate<'a>>,
 {
     if handle.len() < FILE_HANDLE_HEADER_SIZE || handle.len() > MAX_FILE_HANDLE_SIZE {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "handle must be a struct file_handle: an 8-byte header plus at most MAX_HANDLE_SZ bytes",
-        ));
+        return Err(ResolveError::InvalidHandle);
     }
 
-    let mut attempted = false;
-    let mut last = libc::EXDEV;
+    let mut registered = 0;
+    let mut tried = 0;
+    let mut last_error = None;
+    let mut unidentified = None;
+
     for candidate in candidates {
-        if !wanted_filesystem(candidate.fsid, fsid) {
+        registered += 1;
+        if !wanted_event_fsid(candidate.event_fsid, event_fsid) {
             continue;
         }
-        attempted = true;
+        tried += 1;
         match open_by_handle_at(candidate.fd, handle) {
             Ok(fd) => match fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd())) {
-                Ok(path) => return Ok(path),
-                Err(e) => last = e.raw_os_error().unwrap_or(libc::EIO),
+                Ok(path) => match path_identifies(&fd, &path) {
+                    PathCheck::Identifies | PathCheck::Deleted => return Ok(path),
+                    PathCheck::Mismatch => unidentified = Some(path),
+                    PathCheck::Failed(error) => last_error = Some(error),
+                },
+                Err(error) => last_error = Some(error),
             },
-            Err(e) => last = e.raw_os_error().unwrap_or(libc::EIO),
+            Err(error) => last_error = Some(error),
         }
     }
 
-    if !attempted {
-        // Nothing was tried — no descriptor on the wanted filesystem, or none at
-        // all.  Reporting the last errno would blame the handle for a descriptor
-        // that never got used.
-        return Err(io::Error::from_raw_os_error(libc::EXDEV));
+    if tried == 0 {
+        // Nothing was tried — no descriptor for the wanted fsid, or none at
+        // all.  Reporting the last errno would blame the handle for a
+        // descriptor that never got used.
+        return Err(ResolveError::NoCandidate {
+            event_fsid,
+            registered,
+        });
     }
-    Err(io::Error::from_raw_os_error(last))
+    if let Some(path) = unidentified {
+        // A handle opened, so the selection and the bytes are sound; the path
+        // is the part that failed.  Report that instead of an open error from
+        // an unrelated candidate.
+        return Err(ResolveError::Unidentified {
+            event_fsid,
+            tried,
+            path,
+        });
+    }
+    Err(ResolveError::Attempts {
+        event_fsid,
+        tried,
+        last: last_error.unwrap_or_else(|| io::Error::from_raw_os_error(libc::EIO)),
+    })
 }
 
 /// A path as a C string, rejecting an interior NUL byte.
@@ -1000,28 +1356,137 @@ fn c_path(path: &Path) -> io::Result<CString> {
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains a null byte"))
 }
 
-/// The mount descriptors a caller can resolve handles against, each paired with
-/// the filesystem it is on.
+/// What checking a `readlink` answer against the opened descriptor found.
+enum PathCheck {
+    /// The path names the opened object.
+    Identifies,
+    /// The path carries `/proc`'s unlinked marker; there is no name to stat.
+    Deleted,
+    /// The path exists but names a different object.
+    Mismatch,
+    /// The check itself could not be completed.
+    Failed(io::Error),
+}
+
+/// Check that `path` names the object `fd` refers to.
+///
+/// A `btrfs` file handle opened through the wrong subvolume mount can decode to
+/// a disconnected dentry whose `d_path` is `/`.  Returning that as a path would
+/// name the root directory, a different existing object.  The identity check is
+/// `(st_dev, st_ino)` against `fstat(fd)`; the file type decides whether to
+/// follow a symlink at `path`.
+fn path_identifies(fd: &OwnedFd, path: &Path) -> PathCheck {
+    if carries_deleted_marker(path) {
+        return PathCheck::Deleted;
+    }
+
+    let (device, inode, mode) = match descriptor_identity(fd) {
+        Ok(identity) => identity,
+        Err(error) => return PathCheck::Failed(error),
+    };
+    let metadata = if mode & libc::S_IFMT == libc::S_IFLNK {
+        fs::symlink_metadata(path)
+    } else {
+        fs::metadata(path)
+    };
+    match metadata {
+        Ok(metadata) => {
+            use std::os::unix::fs::MetadataExt;
+            if metadata.dev() == device && metadata.ino() == inode {
+                PathCheck::Identifies
+            } else {
+                PathCheck::Mismatch
+            }
+        }
+        Err(error) => PathCheck::Failed(error),
+    }
+}
+
+/// The `(st_dev, st_ino, st_mode)` of an open descriptor.
+#[allow(clippy::unnecessary_cast)]
+fn descriptor_identity(fd: &OwnedFd) -> io::Result<(u64, u64, u32)> {
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `fd` is a live descriptor and `stat` points at writable storage
+    // for the type the kernel fills.
+    let ret = unsafe { libc::fstat(fd.as_raw_fd(), stat.as_mut_ptr()) };
+    if ret != 0 {
+        return Err(io::Error::from_raw_os_error(errno()));
+    }
+    // SAFETY: `fstat` returned success and initialized the whole struct.
+    let stat = unsafe { stat.assume_init() };
+    Ok((stat.st_dev as u64, stat.st_ino as u64, stat.st_mode as u32))
+}
+
+/// Whether any path component ends in `/proc`'s deleted marker.
+///
+/// The marker is reported raw by the crate, and an object that has no name
+/// cannot be checked with `stat`.  This mirrors the event-side rule in
+/// [`FidEvent::is_deleted`](crate::fid::FidEvent::is_deleted); the path layer
+/// deliberately does not depend on the event types.
+fn carries_deleted_marker(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    path.components().any(|component| match component {
+        std::path::Component::Normal(name) => name.as_bytes().ends_with(b" (deleted)"),
+        _ => false,
+    })
+}
+
+/// The mount descriptors a caller can resolve handles against, each with the
+/// event fsid it answers for.
 ///
 /// [`open_by_handle_at`] takes a descriptor on the handle's own filesystem, and
-/// [`resolve_file_handle`] filters by fsid so it does not open the same bytes
-/// against the wrong one.  Both need the same fact — *which filesystem is this
-/// descriptor on* — and that fact is a property of the descriptor, not of any
-/// one call.  Keeping the pair here is what stops every caller from maintaining
-/// a parallel array of fsids and getting it out of step.
+/// resolution filters by event fsid so it does not open the same bytes against
+/// the wrong one.  Keeping the pair here stops every caller from maintaining a
+/// parallel array of fsids and getting it out of step.
 ///
-/// # The fsid is learned once, from the descriptor itself
+/// # Three ways to register a descriptor
 ///
-/// [`add`](Self::add) asks the kernel ([`fsid_of_fd`]) instead of taking the
-/// caller's word for it, because a mismatch is silent: the handle opens, the
-/// `readlink` succeeds, and the path names a **different existing file** on
-/// another filesystem.  Probing costs one `fstatfs` per descriptor, once.
+/// | Method | The claim it records |
+/// |---|---|
+/// | [`add`](Self::add) | the descriptor's own `fstatfs` answer |
+/// | [`add_for`](Self::add_for) | an event fsid the caller supplies |
+/// | [`add_any`](Self::add_any) | no fsid claim; tried for every event |
+///
+/// [`add`](Self::add) is the default.  It is correct for every filesystem that
+/// reports one fsid for the whole thing, and for a `btrfs` inode mark on the
+/// same subvolume as the descriptor.  [`add_for`](Self::add_for) is the form
+/// for a descriptor whose `statfs` answer differs from the fsid the events
+/// carry; on `btrfs` that is a top-level filesystem mark resolved through a
+/// subvolume mount.
+///
+/// # The btrfs case
+///
+/// `btrfs` XORs the subvolume's root id into the low word of `statfs.f_fsid`,
+/// so every subvolume answers with its own fsid.  The kernel accepts a
+/// filesystem mark only on the top-level subvolume, and every event from that
+/// mark carries the top-level fsid.  A descriptor on `/home`, when `/home` is a
+/// subvolume, reports the subvolume's fsid instead.
+///
+/// Registering that descriptor with [`add`](Self::add) makes the filter skip
+/// it, and the resolution answers [`ResolveError::NoCandidate`] while the one
+/// descriptor that could answer sits unused.  The fix is to register it under
+/// the mark's event fsid:
+///
+/// ```rust,no_run
+/// use fanotify_fid::handle::{EventFsid, Mounts};
+///
+/// let top = EventFsid::of_marked_path("/mnt/btrfs-top")?;
+/// let mounts = Mounts::new()
+///     .with_fd_for(std::fs::File::open("/home")?, top)?
+///     .with_fd_for(std::fs::File::open("/var/lib")?, top)?;
+/// # Ok::<(), std::io::Error>(())
+/// ```
+///
+/// The descriptor chooses which mount's paths resolution reports.  When several
+/// subvolume mounts answer for the same top-level fsid, the resolver tries them
+/// in insertion order and skips one whose path does not identify the opened
+/// object.
 ///
 /// # An open descriptor, not a path
 ///
-/// `add` takes anything [`AsFd`], so a caller can pass a directory it already
-/// has open, or open one at the mount point.  No path is stored, so a mount that
-/// moves does not leave this collection pointing somewhere stale.
+/// Every registration takes anything [`AsFd`], so a caller can pass a directory
+/// it already has open, or open one at the mount point.  No path is stored, so a
+/// mount that moves does not leave this collection pointing somewhere stale.
 ///
 /// ```
 /// use fanotify_fid::handle::Mounts;
@@ -1031,34 +1496,17 @@ fn c_path(path: &Path) -> io::Result<CString> {
 /// assert_eq!(mounts.len(), 1);
 /// # Ok::<(), std::io::Error>(())
 /// ```
-///
-/// # When the two fsids cannot be compared (btrfs)
-///
-/// The filter compares two `statfs` answers: the event's, and the one learned
-/// from the descriptor.  On `btrfs` those answers are **per subvolume**, so one
-/// filesystem reports several ids — a handle from `/home` and a descriptor added
-/// from `/` carry different fsids although both are on the same `btrfs`.  The
-/// descriptor is then filtered out, and [`resolve_file_handle_in`] answers `EXDEV`
-/// — the error it documents for "nothing was tried" — while the one descriptor
-/// that could answer sits unused.
-///
-/// [`add_unfiltered`](Self::add_unfiltered) records no fsid for a descriptor, so
-/// the rule "an unknown fsid matches" (see [`Candidate`]) lets it be tried for
-/// every event.  That is the escape hatch for this case, and for a caller who
-/// knows a descriptor is the only candidate.  It is per descriptor, and never the
-/// default: it gives up the guarantee that a handle's bytes are only opened
-/// against the filesystem they came from.
 #[derive(Debug, Default)]
 pub struct Mounts {
-    /// Each descriptor with the fsid learned for it — or `None` when it carries
-    /// no fsid claim at all ([`add_unfiltered`](Mounts::add_unfiltered), or a
-    /// probe that failed) — in one vector.
+    /// Each descriptor with the event fsid it answers for — or `None` when it
+    /// carries no claim ([`add_any`](Mounts::add_any), or a probe that failed)
+    /// — in one vector.
     ///
     /// Paired rather than zipped from two vectors because resolution asks
     /// "which of these may answer for this fsid" once per cache miss, and one
     /// contiguous run of `(descriptor, fsid)` is both a single pass and the
     /// iterator [`candidates`](Self::candidates) yields with no collection step.
-    entries: Vec<(OwnedFd, Option<Fsid>)>,
+    entries: Vec<(OwnedFd, Option<EventFsid>)>,
 }
 
 impl Mounts {
@@ -1067,11 +1515,15 @@ impl Mounts {
         Self::default()
     }
 
-    /// Add a descriptor, learning its fsid from the kernel.
+    /// Add a descriptor under the fsid its own `fstatfs` reports.
     ///
     /// The fsid is recorded as unknown if `fstatfs` fails, which costs only the
-    /// pre-filter below — resolution still tries the descriptor.  That is the
-    /// same state [`add_unfiltered`](Self::add_unfiltered) asks for on purpose.
+    /// pre-filter — resolution still tries the descriptor.  That is the same
+    /// state [`add_any`](Self::add_any) asks for on purpose.
+    ///
+    /// This is the right default.  On `btrfs`, it is right for an inode mark on
+    /// the descriptor's own subvolume; for a top-level filesystem mark resolved
+    /// through a subvolume mount, use [`add_for`](Self::add_for).
     ///
     /// # Errors
     ///
@@ -1080,7 +1532,7 @@ impl Mounts {
     pub fn add<Fd: AsFd>(&mut self, fd: Fd) -> io::Result<&mut Self> {
         // The fsid probe runs first so that a `try_clone` failure does not leave
         // an entry with a descriptor and no fsid.
-        let known = fsid_of_fd(&fd).ok();
+        let known = statfs_fsid_of_fd(&fd).ok().map(EventFsid::from_raw);
         self.entries.push((fd.as_fd().try_clone_to_owned()?, known));
         Ok(self)
     }
@@ -1091,35 +1543,51 @@ impl Mounts {
         Ok(self)
     }
 
-    /// Add a descriptor whose filesystem is already known.
+    /// Add a descriptor that answers for `event_fsid`.
     ///
-    /// For a caller that has just called [`fsid_of_fd`] or
-    /// [`fsid_of_path`] itself and would rather not spend a second `fstatfs`.
-    /// Passing the wrong fsid here is the one way to get the silent mismatch
-    /// [`add`](Self::add) exists to prevent, so prefer `add` unless the value
-    /// came from this crate.
+    /// The caller asserts that the descriptor is on the filesystem whose events
+    /// carry `event_fsid`.  The value should come from
+    /// [`EventFsid::of_marked_path`] on the mark's path or from
+    /// [`FidEvent::fsid`](crate::fid::FidEvent::fsid).  A value from
+    /// [`statfs_fsid_of_fd`] is the descriptor's own `statfs` answer, which on
+    /// `btrfs` is a different fact.
+    ///
+    /// This is how a `btrfs` top-level filesystem mark is resolved through a
+    /// subvolume mount: register the subvolume descriptor under the top-level
+    /// mark's fsid.  The descriptor still decides which mount's paths are
+    /// reported.
+    ///
+    /// # The assertion is the safety boundary
+    ///
+    /// A wrong `event_fsid` is the one way to get the silent mismatch the
+    /// filter exists to prevent: the handle opens, the `readlink` succeeds, and
+    /// the path names a *different, existing* file on another filesystem.
+    /// Passing the mark's fsid for a descriptor on that mark's filesystem is
+    /// exact; passing an arbitrary value is not.
     ///
     /// # Errors
     ///
     /// As [`add`](Self::add): the descriptor is duplicated.
-    pub fn add_with_fsid<Fd: AsFd>(&mut self, fd: Fd, fsid: Fsid) -> io::Result<&mut Self> {
+    pub fn add_for<Fd: AsFd>(&mut self, fd: Fd, event_fsid: EventFsid) -> io::Result<&mut Self> {
         self.entries
-            .push((fd.as_fd().try_clone_to_owned()?, Some(fsid)));
+            .push((fd.as_fd().try_clone_to_owned()?, Some(event_fsid)));
+        Ok(self)
+    }
+
+    /// [`add_for`](Self::add_for), for building a collection in one expression.
+    pub fn with_fd_for<Fd: AsFd>(mut self, fd: Fd, event_fsid: EventFsid) -> io::Result<Self> {
+        self.add_for(fd, event_fsid)?;
         Ok(self)
     }
 
     /// Add a descriptor that will be tried for **any** event fsid.
     ///
     /// No fsid is recorded, and an unknown fsid matches every wanted one (see
-    /// [`Candidate`]), so the pre-filter never skips this descriptor.  That is
-    /// what a caller wants when the kernel's ids cannot be compared: `btrfs`
-    /// reports a per-subvolume fsid, so a descriptor added from one subvolume is
-    /// filtered out for an event from another, and the resolution would answer
-    /// `EXDEV` without trying the descriptor that could have answered.  The type
-    /// docs describe that case; this method is how a caller states it.
-    ///
-    /// It is also the form for a descriptor the caller knows is the only
-    /// candidate, where the filter can only get in the way.
+    /// [`Candidate`]), so the pre-filter never skips this descriptor.  Use it
+    /// when the descriptor's identity cannot be stated, or when the descriptor
+    /// is known to be the only candidate.  Two zero-fsid filesystems still
+    /// cannot be told apart by this or any other filter; keep them in separate
+    /// [`Mounts`] collections.
     ///
     /// # What it gives up
     ///
@@ -1128,65 +1596,70 @@ impl Mounts {
     /// existing** file, and nothing in the answer says so.  An unfiltered
     /// descriptor is tried for every fsid, so that protection is gone for it.
     /// Prefer [`add`](Self::add); when the event's fsid is known, prefer
-    /// [`add_with_fsid`](Self::add_with_fsid) with that value — it is exact
-    /// without being blind.
+    /// [`add_for`](Self::add_for) with that value.
     ///
     /// # Errors
     ///
     /// As [`add`](Self::add): the descriptor is duplicated.
-    pub fn add_unfiltered<Fd: AsFd>(&mut self, fd: Fd) -> io::Result<&mut Self> {
+    pub fn add_any<Fd: AsFd>(&mut self, fd: Fd) -> io::Result<&mut Self> {
         self.entries.push((fd.as_fd().try_clone_to_owned()?, None));
         Ok(self)
     }
 
-    /// The descriptors on this filesystem, in the order they were added.
+    /// [`add_any`](Self::add_any), for building a collection in one expression.
+    pub fn with_fd_any<Fd: AsFd>(mut self, fd: Fd) -> io::Result<Self> {
+        self.add_any(fd)?;
+        Ok(self)
+    }
+
+    /// The descriptors registered for `event_fsid`, in the order added.
     ///
-    /// A descriptor whose fsid could not be learned is included: its filesystem
+    /// A descriptor whose fsid could not be learned is included: its identity
     /// cannot be shown to differ, and skipping it would refuse a resolution this
     /// crate has no evidence is wrong.  A descriptor added with
-    /// [`add_unfiltered`](Self::add_unfiltered) is included too: it carries no
-    /// fsid to compare, so it lands in every selection.  An empty result therefore
-    /// means "none known to match", not "none can match" — the caller decides what
-    /// to do with that.
-    pub fn on_filesystem(&self, fsid: Fsid) -> Vec<BorrowedFd<'_>> {
+    /// [`add_any`](Self::add_any) is included too: it carries no fsid to
+    /// compare, so it lands in every selection.  An empty result therefore means
+    /// "none known to match", not "none can match" — the caller decides what to
+    /// do with that.
+    pub fn on_event(&self, event_fsid: EventFsid) -> Vec<BorrowedFd<'_>> {
         // Filtered here rather than through `matching`: that returns borrowed
         // descriptors tied to a temporary `Vec`, which cannot be handed out.
         self.entries
             .iter()
-            .filter(|(_, known)| wanted_filesystem(*known, Some(fsid)))
+            .filter(|(_, known)| wanted_event_fsid(*known, Some(event_fsid)))
             .map(|(fd, _)| fd.as_fd())
             .collect()
     }
 
-    /// The descriptors on this filesystem, as references for a resolution call.
+    /// The descriptors registered for `event_fsid`, as owned references.
     ///
-    /// [`on_filesystem`](Self::on_filesystem) returns borrowed descriptors,
-    /// which is what an event loop wants; this returns the owned ones in a plain
-    /// `Vec`, which is what asking the filesystem wants.  Both select the same
-    /// descriptors.
-    pub fn matching(&self, fsid: Fsid) -> Vec<&OwnedFd> {
+    /// [`on_event`](Self::on_event) returns borrowed descriptors, which is what
+    /// an event loop wants; this returns the owned ones in a plain `Vec`, which
+    /// is what asking the filesystem wants.  Both select the same descriptors.
+    pub fn matching(&self, event_fsid: EventFsid) -> Vec<&OwnedFd> {
         self.entries
             .iter()
-            .filter(|(_, known)| wanted_filesystem(*known, Some(fsid)))
+            .filter(|(_, known)| wanted_event_fsid(*known, Some(event_fsid)))
             .map(|(fd, _)| fd)
             .collect()
     }
 
-    /// Every descriptor with what is known about each one's filesystem.
+    /// Every descriptor with the event fsid it answers for.
     ///
-    /// The fsid carried alongside each descriptor is what stops
+    /// The claim carried alongside each descriptor is what stops
     /// [`resolve_file_handle_in`] from spending an `fstatfs` per candidate: a
-    /// descriptor whose fsid was learned by [`add`](Self::add) is already known
-    /// to be on the filesystem or not.  A descriptor added with
-    /// [`add_unfiltered`](Self::add_unfiltered) is handed over with no fsid, which
-    /// is what makes it match every wanted one.  An iterator rather than a slice
-    /// or a `Vec`, so resolution walks the descriptors in place instead of copying
+    /// descriptor registered by [`add`](Self::add) already has its `statfs`
+    /// answer, and one registered by [`add_for`](Self::add_for) has the value
+    /// the caller declared.  A descriptor added with
+    /// [`add_any`](Self::add_any) is handed over with no fsid, which is what
+    /// makes it match every wanted one.  An iterator rather than a slice or a
+    /// `Vec`, so resolution walks the descriptors in place instead of copying
     /// them somewhere first.  A caller that wants the descriptors alone has
-    /// [`on_filesystem`](Self::on_filesystem) and [`iter`](Self::iter).
+    /// [`on_event`](Self::on_event) and [`iter`](Self::iter).
     pub fn candidates(&self) -> impl Iterator<Item = Candidate<'_>> + use<'_> {
         self.entries.iter().map(|(fd, known)| Candidate {
             fd: fd.as_fd(),
-            fsid: *known,
+            event_fsid: *known,
         })
     }
 
@@ -1205,12 +1678,12 @@ impl Mounts {
         self.entries.is_empty()
     }
 
-    /// The fsid learned for the descriptor at `index`, if it was learned.
+    /// The event fsid the descriptor at `index` answers for, if it has one.
     ///
-    /// `None` for a descriptor added with
-    /// [`add_unfiltered`](Self::add_unfiltered), and for one whose `fstatfs`
-    /// failed: neither carries an fsid, so both match every wanted one.
-    pub fn fsid_at(&self, index: usize) -> Option<Fsid> {
+    /// `None` for a descriptor added with [`add_any`](Self::add_any), and for
+    /// one whose `fstatfs` failed: neither carries a claim, so both match every
+    /// wanted one.
+    pub fn event_fsid_at(&self, index: usize) -> Option<EventFsid> {
         self.entries.get(index).and_then(|(_, known)| *known)
     }
 }
@@ -1227,40 +1700,66 @@ impl std::ops::Index<usize> for Mounts {
 mod tests {
     use super::*;
 
-    /// The rule an unfiltered descriptor relies on, as a truth table: an unknown
+    /// The rule an unclaimed descriptor relies on, as a truth table: an unknown
     /// fsid on either side matches, and two known ones match only when equal.
     #[test]
-    fn an_unknown_filesystem_matches_every_wanted_one() {
-        let want = (0x1234, 0x5678);
-        let other = (0x1234, 0x5679);
+    fn an_unknown_event_fsid_matches_every_wanted_one() {
+        let want = EventFsid::from_raw((0x1234, 0x5678));
+        let other = EventFsid::from_raw((0x1234, 0x5679));
 
-        assert!(wanted_filesystem(None, Some(want)));
-        assert!(wanted_filesystem(None, None));
-        assert!(wanted_filesystem(Some(want), None));
-        assert!(wanted_filesystem(Some(want), Some(want)));
-        assert!(!wanted_filesystem(Some(other), Some(want)));
+        assert!(wanted_event_fsid(None, Some(want)));
+        assert!(wanted_event_fsid(None, None));
+        assert!(wanted_event_fsid(Some(want), None));
+        assert!(wanted_event_fsid(Some(want), Some(want)));
+        assert!(!wanted_event_fsid(Some(other), Some(want)));
     }
 
-    /// An unfiltered descriptor stores no fsid, so it is offered to every fsid and
-    /// never selected out — without `wanted_filesystem` knowing about it.
+    /// A descriptor registered with `add_any` stores no fsid, so it is offered
+    /// to every fsid and never selected out.
     #[test]
-    fn an_unfiltered_descriptor_carries_no_fsid_and_matches_every_wanted_one() {
+    fn an_any_descriptor_carries_no_fsid_and_matches_every_wanted_one() {
         let cwd = std::fs::File::open(std::env::current_dir().unwrap()).expect("open the cwd");
         let mut mounts = Mounts::new();
-        mounts.add_unfiltered(&cwd).unwrap();
+        mounts.add_any(&cwd).unwrap();
 
         assert_eq!(mounts.len(), 1);
-        assert_eq!(mounts.fsid_at(0), None);
+        assert_eq!(mounts.event_fsid_at(0), None);
 
         let mut candidates = mounts.candidates();
         let candidate = candidates.next().expect("the entry added above");
-        assert_eq!(candidate.fsid, None);
+        assert_eq!(candidate.event_fsid, None);
         assert_eq!(candidates.count(), 0, "one entry, one candidate");
 
         // The pre-filter a caller may use directly keeps it for an fsid no probe
         // could have produced, which is what "tried for any fsid" means.
-        assert_eq!(mounts.on_filesystem((0xdead, 1)).len(), 1);
-        assert_eq!(mounts.matching((0xdead, 1)).len(), 1);
+        let wanted = EventFsid::from_raw((0xdead, 1));
+        assert_eq!(mounts.on_event(wanted).len(), 1);
+        assert_eq!(mounts.matching(wanted).len(), 1);
+    }
+
+    #[test]
+    fn an_event_fsid_displays_as_two_hex_words() {
+        assert_eq!(
+            EventFsid::from_raw((0x8ec5bd17u32 as i32, 0x4f93a9c6u32 as i32)).to_string(),
+            "8ec5bd17:4f93a9c6"
+        );
+    }
+
+    /// A path that names a different object is not accepted, and the deleted
+    /// marker is accepted without a stat because there is no name left to ask.
+    #[test]
+    fn a_path_must_name_the_opened_object_to_be_returned() {
+        let exe = std::env::current_exe().unwrap();
+        let fd: OwnedFd = std::fs::File::open(&exe).unwrap().into();
+        assert!(matches!(path_identifies(&fd, &exe), PathCheck::Identifies));
+        assert!(matches!(
+            path_identifies(&fd, Path::new("/")),
+            PathCheck::Mismatch
+        ));
+        assert!(matches!(
+            path_identifies(&fd, Path::new("/gone (deleted)")),
+            PathCheck::Deleted
+        ));
     }
 
     /// The two pointer casts in this module assume the alignment; assert it

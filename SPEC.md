@@ -1,6 +1,6 @@
 # fanotify-fid — specification
 
-Complete reference for `fanotify-fid` 0.9.0: installation, the data model, the behavioral contract, privileges, kernel feature floors, design refusals, and a map of the public API. The crate parses Linux fanotify events and manipulates file handles, handing out what the kernel reports and deciding as little as possible. `rustdoc` is the authority for details; this file states the contracts.
+Complete reference for the unreleased `fanotify-fid` API after 0.9.0: installation, the data model, the behavioral contract, privileges, kernel feature floors, design refusals, and a map of the public API. The crate parses Linux fanotify events and manipulates file handles, handing out what the kernel reports and deciding as little as possible. `rustdoc` is the authority for details; this file states the contracts.
 
 ## 1. Installation
 
@@ -45,10 +45,10 @@ An event names its object in one of three ways, each a different wire format:
 | Identity | Type | What the event carries |
 |---|---|---|
 | descriptor | `FdEvent` | an open descriptor the kernel installed for this process, in `metadata.fd` |
-| file handle (FID) | `FidEvent` | an fsid plus an opaque filesystem handle, as info records |
+| file handle (FID) | `FidEvent` | the mark's event fsid plus an opaque filesystem handle, as info records |
 | mount | `FidEvent` | a mount ID (`FidEvent::mnt_id`), read by the same reader as FID |
 
-For a FID group, `metadata.fd` is `FAN_NOFD`; the one exception is a `FAN_REPORT_FD_ERROR` group, whose `fd` field may hold a negative errno instead (`FidEvent::fd_error`). A mount event is a FID-format event whose identity record is the mount ID: no handle, no name, no fsid. A FID event never carries a path; turning an fsid and a handle into one is a separate, privileged call (section 3.3).
+For a FID group, `metadata.fd` is `FAN_NOFD`; the one exception is a `FAN_REPORT_FD_ERROR` group, whose `fd` field may hold a negative errno instead (`FidEvent::fd_error`). A mount event is a FID-format event whose identity record is the mount ID: no handle, no name, no fsid. A FID event never carries a path; turning an event fsid and a handle into one is a separate, privileged call (section 3.3).
 
 ### The three axes
 
@@ -124,18 +124,18 @@ These are not gaps to be filled. The kernel is the authority on them, and the cr
 ### 3.3 Path resolution
 
 1. **`PathResolver` is where learned knowledge lives between calls.** `PathResolver<C: PathStore>` holds a store (default `HandleCache`), the `Mounts` it may resolve against, and a syscall-fallback switch. Its reason to exist is the guarantee "one handle resolves to one answer, consistently": while the store holds an answer, every caller of that handle gets it.
-2. **A store hit spends no syscall, and reading one costs no copy.** `PathStore` is one operation for reading — `with_path(&self, fsid, handle, f: impl FnOnce(&Path) -> R) -> Option<R>` — and `PathMemo: PathStore` is the separate capability for writing: `remember(&self, fsid, handle, &Path)` and `forget(&self, fsid, handle)`. The closure is what lets a store behind a lock answer without copying and without leaking a guard, while a store whose values are owned in place answers from a plain borrow; both take `&self`, because a resolver holds **one** reference to the store and cannot hold a mutable one for writing beside it. `HandleCache` is an unbounded two-level map behind a `RwLock` (so one `&HandleCache` reads and records) and adds `path_of` for an owned answer; `NoCache` keeps nothing, so every resolution asks the filesystem.
+2. **A store hit spends no syscall, and reading one costs no copy.** `PathStore` is one operation for reading — `with_path(&self, event_fsid, handle, f: impl FnOnce(&Path) -> R) -> Option<R>` — and `PathMemo: PathStore` is the separate capability for writing: `remember(&self, event_fsid, handle, &Path)` and `forget(&self, event_fsid, handle)`. The closure is what lets a store behind a lock answer without copying and without leaking a guard, while a store whose values are owned in place answers from a plain borrow; both take `&self`, because a resolver holds **one** reference to the store and cannot hold a mutable one for writing beside it. `HandleCache` is an unbounded two-level map behind a `RwLock` (so one `&HandleCache` reads and records) and adds `path_of` for an owned answer; `NoCache` keeps nothing, so every resolution asks the filesystem.
 3. **A resolution writes nothing unless a `PathMemo` is passed.** With one, a `DFID_NAME` resolution records the entry's own handle (so a later `FID` record about the same object resolves from the store) and `resolve_dir` records the parent directory it decoded by syscall. Without one, the store is only ever read, which is why the read-only form takes `&self` and can run while the caller holds any number of shared borrows of it.
-4. **The fsid filter decides which descriptors may answer.** Only candidates whose fsid matches the event's are tried; an unknown fsid on either side matches, because no evidence is not evidence against. *Consequence:* a descriptor whose fsid could not be read is tried rather than skipped, and the filter's cost is at most one descriptor too many tried, never a wrong path.
-4. **`EXDEV` means no candidate was on that filesystem at all** — a registration gap, not a property of the handle. With `set_syscall_fallback(false)` the resolver answers only from its store and never calls `open_by_handle_at`, so an unprivileged process gets `EXDEV` instead of `EPERM` whenever the store has not been taught the answer. Otherwise the error is the last errno of the attempts on a matching filesystem: `EPERM` without `CAP_DAC_READ_SEARCH`, `ESTALE` for a handle the filesystem cannot decode, `EINVAL` for a malformed handle.
-5. **`resolve_dir` appends one path component and validates it.** An empty name or `.` returns the directory itself, byte for byte. A name containing `/` or NUL, or equal to `..`, is `InvalidInput` rather than something spliced into the path. The directory half is resolved before the name is validated.
-6. **`resolve_event` tries three shapes in order** and lands the first that answers on the event as `FidEvent::path`: the parent handle plus entry name of a `DFID_NAME` record; the source side of a `FAN_RENAME` event; the object's own handle from a `FID`/`DFID` record. It returns an `EventResolution` (`Resolved`, `AlreadyResolved`, `NothingToResolve`, `Unresolvable`) rather than an errno, so "nothing to resolve" and "the answer was unavailable" stay apart. It takes `&self` and never records; `resolve_event_memo` is the same call with a `PathMemo` to teach. A rename's target side is resolved by the separate `resolve_rename_target`, because it names a different parent and costs a syscall the event itself does not imply.
-7. **`resolve_events` makes one pass; `resolve_events_memo` repeats until no further event can be resolved.** Repeating is only meaningful when the batch records what it learned — without a memo the second pass would ask the filesystem the same questions again — so the loop belongs to the memo form. The `Resolution` both return describes the last pass that resolved something — `resolved`, `already_resolved`, `unresolved`, and `passes` as that pass's own number, so a batch settled on the first pass reports `passes == 1`. *Consequence:* a second call on a settled batch reports `resolved == 0`, which is what makes the number usable as a progress check.
-8. **`resolve_file_handle` and `resolve_file_handle_in` are the same resolution over different inputs.** The first takes a bare `&[OwnedFd]`, which carries no fsid, so it asks the kernel once per descriptor **per call**; the second takes `Candidate`s whose fsids were learned when the descriptors were added (`Mounts::candidates()`), so the filter costs nothing. Prefer the second whenever the descriptors outlive the call.
-9. **`Mounts::add` learns each descriptor's fsid from the kernel** (`fsid_of_fd`), records it as unknown if the probe fails, and duplicates the descriptor (`F_DUPFD_CLOEXEC`). `add` is the safe form; `add_with_fsid` exists for a caller that already probed, and a wrong fsid passed there is the one way to get a silent mismatch — the handle opens, the `readlink` succeeds, and the path names a *different, existing* file on another filesystem. `add_unfiltered` records no fsid at all, so the descriptor is tried for every event: the escape hatch for a filesystem whose `statfs` answer and the event's cannot be compared — `btrfs` reports one fsid per subvolume, so a descriptor added from one subvolume is filtered out for an event from another, and the resolution answers `EXDEV` without having tried the one descriptor that could answer — and for a descriptor the caller knows is the only candidate. It gives up the protection the filter exists for, so it is per descriptor, documented on the method, and never the default.
-10. **Paths are best-effort and cannot be otherwise.** The only way back from an open handle is `open_by_handle_at` followed by `readlink("/proc/self/fd/N")`, so the answer is the path at that moment; a concurrent rename between the open and the readlink makes it a description of a moment, not an invariant. An unlinked object keeps its `" (deleted)"` marker (section 3.4).
-11. **The zero-fsid limitation is the interface's, not a choice.** No `Fsid` value is reserved: `(0, 0)` is a filesystem that reports zero, not a missing one, and it matches like any other value. Some filesystems do report zero — `fanotify(7)` names `fuse(4)` — and the kernel offers no field that separates two such instances, so a filter over the event's own fields cannot either. *Consequence:* two zero-fsid filesystems watched through one group share a slot in the fsid-keyed store; a caller in that position keeps one `Mounts` and one store per filesystem. Everywhere else the fsid is what stops one filesystem's handle bytes from resolving to another's path — several pseudo-filesystems hand out identical bytes for their roots.
-12. **A hit is knowledge, not the current tree.** The store is keyed by `(fsid, handle)` and holds the path learned; a rename changes the path and not the handle, so a consistent store does not self-heal. A renamed **file** invalidates one cached entry. A renamed **directory** invalidates its own entry and every cached descendant, which a flat store cannot enumerate; the caller drops the filesystem's level (`HandleCache::clear` for one filesystem, `forget_filesystem` for several) or bounds staleness with a TTL/bounded store. Forgetting only the moved directory is not a partial fix once descendants are cached — descendants stay at old paths and the store's answers contradict each other. `resolve_rename_target` reads and returns; it records nothing, and `FAN_RENAME` carries the moved object's handle only with `FAN_REPORT_TARGET_FID`.
+4. **The filter compares event fsids.** `EventFsid` is the fsid a mark caches and every FID event it raises carries; `statfs_fsid_of_path` and `statfs_fsid_of_fd` report the raw `statfs` answer for a path or descriptor. Only candidates registered for the event's fsid are tried; an unknown event fsid on either side matches, because no evidence is not evidence against. *Consequence:* a descriptor whose claim could not be read is tried rather than skipped, and the filter's cost is at most one descriptor too many tried, never a wrong path.
+5. **A failed resolution says why.** `resolve_file_handle_in` and `PathResolver::resolve_handle` return `ResolveError`: `NoCandidate { event_fsid, registered }` when no descriptor answers (with `registered == 0` distinguishing "none added" from "all filtered"), `Attempts { event_fsid, tried, last }` when candidates were tried and failed, `Unidentified { event_fsid, tried, path }` when a handle opened but no path named the opened object, `NoStoreHit` when the store missed and the syscall fallback is off, `InvalidHandle` for malformed bytes, and `InvalidName` for a name that is not one path component. `ResolveError::kind()` is the allocation-free classification; `EventResolution::Unresolvable` carries that kind. Converting a `ResolveError` to `io::Error` keeps `EXDEV` for selection failures, the last attempt's errno for `Attempts`, and maps `Unidentified` to `EIO`.
+6. **`resolve_dir` appends one path component and validates it.** An empty name or `.` returns the directory itself, byte for byte. A name containing `/` or NUL, or equal to `..`, is `InvalidName` rather than something spliced into the path. The name is validated before the directory half is resolved.
+7. **`resolve_event` tries three shapes in order** and lands the first that answers on the event as `FidEvent::path`: the parent handle plus entry name of a `DFID_NAME` record; the source side of a `FAN_RENAME` event; the object's own handle from a `FID`/`DFID` record. It returns `EventResolution` (`Resolved`, `AlreadyResolved`, `NothingToResolve`, `Unresolvable(ResolveErrorKind)`) so "nothing to resolve" and "the answer was unavailable" stay apart, with the reason. It takes `&self` and never records; `resolve_event_memo` is the same call with a `PathMemo` to teach. A rename's target side is resolved by `resolve_rename_target`, because it names a different parent and costs a syscall the event itself does not imply.
+8. **`resolve_events` makes one pass; `resolve_events_memo` repeats until no further event can be resolved.** Repeating is only meaningful when the batch records what it learned, so the loop belongs to the memo form. The `Resolution` both return describes the last pass that resolved something — `resolved`, `already_resolved`, `unresolved`, and `passes` as that pass's own number, so a batch settled on the first pass reports `passes == 1`. *Consequence:* a second call on a settled batch reports `resolved == 0`, which is what makes the number usable as a progress check.
+9. **`resolve_file_handle` and `resolve_file_handle_in` are the same resolution over different inputs.** The first takes a bare `&[OwnedFd]`, probes each descriptor's `statfs` fsid as its claim, and therefore cannot express a btrfs mark fsid that differs from the descriptor's own; the second takes `Candidate`s from `Mounts::candidates()`, whose claims were recorded when the descriptors were added, so the filter costs nothing. Prefer the second whenever the descriptors outlive the call, and for every btrfs whole-filesystem case.
+10. **`Mounts` registers a descriptor under an event fsid.** `add` probes the descriptor's own `statfs` answer and records it as the claim; `add_for(fd, event_fsid)` takes the caller's claim; `add_any` records none. All duplicate the descriptor (`F_DUPFD_CLOEXEC`); `add` records `None` when its probe fails. On `btrfs`, `statfs` XORs the subvolume root id into the low word, so each subvolume answers with its own fsid. A filesystem mark is accepted only on the top-level subvolume, and its events carry the top-level fsid; a descriptor on a subvolume mount reports the subvolume's. Register that descriptor with `add_for` and `EventFsid::of_marked_path(top_level)`. `add_any` remains for a descriptor whose identity cannot be stated, or one known to be the only candidate; it gives up the filter's protection. The descriptor still decides which mount's paths are reported.
+11. **A path is checked against the opened object.** The only way back from an open handle is `open_by_handle_at` followed by `readlink("/proc/self/fd/N")`. The answer is compared with `fstat(fd)`'s `(st_dev, st_ino)`; a path that names a different object is skipped, and if no candidate yields an identifying path the resolution is `Unidentified` rather than a wrong path. This is what keeps a disconnected btrfs handle rendered as `/` from being returned. An unlinked object keeps its `" (deleted)"` marker (section 3.4) and is returned unverified, because no name is left to stat. A concurrent rename can make a true path fail the check; that is a false negative. The check proves that the path names the object that was opened; the event-fsid filter remains the guard that the opened object is the event's object, and `add_any` or a wrong `add_for` claim gives that guard up.
+12. **The zero-fsid limitation is the interface's, not a choice.** No `EventFsid` value is reserved: `(0, 0)` is a filesystem that reports zero, not a missing one, and it matches like any other value. Some filesystems do report zero — `fanotify(7)` names `fuse(4)` — and the kernel offers no field that separates two such instances, so a filter over the event's own fields cannot either. *Consequence:* two zero-fsid filesystems watched through one group share a slot in the event-fsid-keyed store; a caller in that position keeps one `Mounts` and one store per filesystem. Everywhere else the fsid is what stops one filesystem's handle bytes from resolving to another's path — several pseudo-filesystems hand out identical bytes for their roots.
+13. **A hit is knowledge, not the current tree.** The store is keyed by `(EventFsid, handle)` and holds the path learned; a rename changes the path and not the handle, so a consistent store does not self-heal. A renamed **file** invalidates one cached entry. A renamed **directory** invalidates its own entry and every cached descendant, which a flat store cannot enumerate; the caller drops the event-fsid level (`HandleCache::clear` for one scope, `forget_scope` for several) or bounds staleness with a TTL/bounded store. Forgetting only the moved directory is not a partial fix once descendants are cached — descendants stay at old paths and the store's answers contradict each other. `resolve_rename_target` reads and returns; it records nothing, and `FAN_RENAME` carries the moved object's handle only with `FAN_REPORT_TARGET_FID`.
 
 ### 3.4 The deleted-marker contract
 
@@ -230,7 +230,7 @@ A user namespace is not a privileged environment: `CapEff` inside a nested user 
 | `FidEvent`, `Pidfd`, `RenameSide`, `parse_fid_events`, `parse_fid_events_into`, `parse_fid_events_reported` *prelude* | FID-format events and their parsers |
 | `FdEvent`, `parse_fd_events` *prelude* | fd-format events and the non-adopting byte walk |
 | `parse::EventStop`, `parse::ParseReport` *prelude* | how far an event walk got, and why it stopped |
-| `handle::{Fsid, FileHandle, Candidate, HandleCache, Mounts, NoCache, PathStore, PathMemo, resolve_file_handle, resolve_file_handle_in}` *prelude* | handle identity, where paths are kept, and the syscalls around it |
+| `handle::{Fsid, EventFsid, FileHandle, Candidate, HandleCache, Mounts, NoCache, PathStore, PathMemo, ResolveError, ResolveErrorKind, resolve_file_handle, resolve_file_handle_in}` *prelude* | handle identity, where paths are kept, and the syscalls around it |
 | `resolve::{PathResolver, Resolution, EventResolution}` *prelude* | batch resolution over a store |
 | `response::FanotifyResponse` *prelude* | a permission decision |
 | `FanotifyError`, `Result` *prelude* | the error type and the crate's `Result` alias |
@@ -311,6 +311,13 @@ pub fn parse_fid_events_into<'buf>(events: &mut Vec<FidEvent<'buf>>, buf: &'buf 
 
 ```rust
 pub type Fsid = (i32, i32);
+pub struct EventFsid(Fsid);
+impl EventFsid {
+    pub fn of_marked_path<P: AsRef<Path> + ?Sized>(path: &P) -> io::Result<Self>;
+    pub fn of_marked_fd<Fd: AsFd>(fd: Fd) -> io::Result<Self>;
+    pub const fn from_raw(raw: Fsid) -> Self;
+    pub const fn raw(self) -> Fsid;
+}
 pub type FileHandle = Vec<u8>;
 pub const FILE_HANDLE_HEADER_SIZE: usize = 8;
 pub const MAX_FILE_HANDLE_SIZE: usize = FILE_HANDLE_HEADER_SIZE + MAX_HANDLE_SZ;
@@ -318,37 +325,39 @@ pub const MAX_FILE_HANDLE_SIZE: usize = FILE_HANDLE_HEADER_SIZE + MAX_HANDLE_SZ;
 pub fn handle_from_fd<Fd: AsFd>(fd: Fd) -> io::Result<FileHandle>;
 pub fn name_to_handle_at<P: AsRef<Path> + ?Sized>(path: &P) -> io::Result<FileHandle>;
 pub fn open_by_handle_at<Fd: AsFd>(mount_fd: Fd, handle: &[u8]) -> io::Result<OwnedFd>;
-pub fn fsid_of_path<P: AsRef<Path> + ?Sized>(path: &P) -> io::Result<Fsid>;
-pub fn fsid_of_fd<Fd: AsFd>(fd: Fd) -> io::Result<Fsid>;
-pub fn resolve_file_handle(mount_fds: &[OwnedFd], fsid: Option<Fsid>, handle: &[u8]) -> io::Result<PathBuf>;
+pub fn statfs_fsid_of_path<P: AsRef<Path> + ?Sized>(path: &P) -> io::Result<Fsid>;
+pub fn statfs_fsid_of_fd<Fd: AsFd>(fd: Fd) -> io::Result<Fsid>;
+pub fn resolve_file_handle(mount_fds: &[OwnedFd], event_fsid: Option<EventFsid>,
+                           handle: &[u8]) -> Result<PathBuf, ResolveError>;
 pub fn resolve_file_handle_in<'a, I: IntoIterator<Item = Candidate<'a>>>(
-    candidates: I, fsid: Option<Fsid>, handle: &[u8]) -> io::Result<PathBuf>;
+    candidates: I, event_fsid: Option<EventFsid>, handle: &[u8]) -> Result<PathBuf, ResolveError>;
 ```
-
 `handle_from_fd` and `name_to_handle_at` ask for a FID rather than an openable handle, so they work on filesystems with no `fh_to_dentry`; on a pre-6.13 kernel `AT_HANDLE_FID` is retried without. `open_by_handle_at` opens `O_PATH`, so the result names the object and can be `readlink`ed but not read or written.
 
 ```rust
 pub trait PathStore {
     // Read.  The closure receives the path for the duration of the call, which is
     // what lets a store behind a lock answer without copying and without leaking.
-    fn with_path<R>(&self, fsid: Fsid, handle: &[u8], f: impl FnOnce(&Path) -> R) -> Option<R>;
+    fn with_path<R>(&self, event_fsid: EventFsid, handle: &[u8],
+                    f: impl FnOnce(&Path) -> R) -> Option<R>;
 }
 impl<T: PathStore + ?Sized> PathStore for &T;   // so `&store` and `store` are one call
 
 pub trait PathMemo: PathStore {
-    fn remember(&self, fsid: Fsid, handle: &[u8], path: &Path);   // default: nothing
-    fn forget(&self, fsid: Fsid, handle: &[u8]);                  // default: nothing
+    fn remember(&self, event_fsid: EventFsid, handle: &[u8], path: &Path);   // default: nothing
+    fn forget(&self, event_fsid: EventFsid, handle: &[u8]);                  // default: nothing
 }
-pub struct Candidate<'a> { pub fd: BorrowedFd<'a>, pub fsid: Option<Fsid> }
+pub struct Candidate<'a> { pub fd: BorrowedFd<'a>, pub event_fsid: Option<EventFsid> }
 
 impl HandleCache {   // Default, Debug; the PathStore default
     pub fn new() -> Self;
     pub fn len(&self) -> usize;                    pub fn is_empty(&self) -> bool;
-    pub fn filesystems(&self) -> usize;            pub fn clear(&self);
-    pub fn forget_filesystem(&self, fsid: Fsid);
-    pub fn entries(&self) -> Vec<(Fsid, FileHandle, PathBuf)>;   // copied out, for inspection
-    pub fn with_path<R>(&self, fsid: Fsid, handle: &[u8], f: impl FnOnce(&Path) -> R) -> Option<R>;
-    pub fn path_of(&self, fsid: Fsid, handle: &[u8]) -> Option<PathBuf>;  // owned, for a keeper
+    pub fn scopes(&self) -> usize;                 pub fn clear(&self);
+    pub fn forget_scope(&self, event_fsid: EventFsid);
+    pub fn entries(&self) -> Vec<(EventFsid, FileHandle, PathBuf)>;   // copied out, for inspection
+    pub fn with_path<R>(&self, event_fsid: EventFsid, handle: &[u8],
+                        f: impl FnOnce(&Path) -> R) -> Option<R>;
+    pub fn path_of(&self, event_fsid: EventFsid, handle: &[u8]) -> Option<PathBuf>;  // owned
 }
 impl Clone for HandleCache;   // a copy of the entries, not a shared handle
 pub struct NoCache;  // keeps nothing, implements PathStore only
@@ -357,14 +366,16 @@ impl Mounts {
     pub fn new() -> Self;
     pub fn add<Fd: AsFd>(&mut self, fd: Fd) -> io::Result<&mut Self>;
     pub fn with_fd<Fd: AsFd>(mut self, fd: Fd) -> io::Result<Self>;
-    pub fn add_with_fsid<Fd: AsFd>(&mut self, fd: Fd, fsid: Fsid) -> io::Result<&mut Self>;
-    pub fn add_unfiltered<Fd: AsFd>(&mut self, fd: Fd) -> io::Result<&mut Self>;
-    pub fn on_filesystem(&self, fsid: Fsid) -> Vec<BorrowedFd<'_>>;
-    pub fn matching(&self, fsid: Fsid) -> Vec<&OwnedFd>;
+    pub fn add_for<Fd: AsFd>(&mut self, fd: Fd, event_fsid: EventFsid) -> io::Result<&mut Self>;
+    pub fn with_fd_for<Fd: AsFd>(mut self, fd: Fd, event_fsid: EventFsid) -> io::Result<Self>;
+    pub fn add_any<Fd: AsFd>(&mut self, fd: Fd) -> io::Result<&mut Self>;
+    pub fn with_fd_any<Fd: AsFd>(mut self, fd: Fd) -> io::Result<Self>;
+    pub fn on_event(&self, event_fsid: EventFsid) -> Vec<BorrowedFd<'_>>;
+    pub fn matching(&self, event_fsid: EventFsid) -> Vec<&OwnedFd>;
     pub fn candidates(&self) -> impl Iterator<Item = Candidate<'_>> + use<'_>;
     pub fn iter(&self) -> impl Iterator<Item = BorrowedFd<'_>>;
     pub fn len(&self) -> usize;                    pub fn is_empty(&self) -> bool;
-    pub fn fsid_at(&self, index: usize) -> Option<Fsid>;
+    pub fn event_fsid_at(&self, index: usize) -> Option<EventFsid>;
 }
 impl Index<usize> for Mounts { type Output = OwnedFd; }
 ```
@@ -381,22 +392,42 @@ impl<'a, C: PathStore + ?Sized> PathResolver<'a, C> {
     pub fn store(&self) -> &C;                     pub fn mounts(&self) -> &Mounts;
 
     // Reading: never records, takes `&self`, so the store can be borrowed freely.
-    pub fn resolve_handle(&self, fsid: Fsid, handle: &[u8]) -> io::Result<PathBuf>;
-    pub fn resolve_dir(&self, fsid: Fsid, handle: &[u8], name: &[u8]) -> io::Result<PathBuf>;
+    pub fn resolve_handle(&self, event_fsid: EventFsid, handle: &[u8])
+        -> Result<PathBuf, ResolveError>;
+    pub fn resolve_dir(&self, event_fsid: EventFsid, handle: &[u8], name: &[u8])
+        -> Result<PathBuf, ResolveError>;
     pub fn resolve_event(&self, event: &mut FidEvent<'_>) -> EventResolution;
-    pub fn resolve_rename_target(&self, event: &FidEvent<'_>) -> Option<io::Result<PathBuf>>;
-    pub fn known(&self, fsid: Fsid, handle: &[u8]) -> Option<PathBuf>;
+    pub fn resolve_rename_target(&self, event: &FidEvent<'_>)
+        -> Option<Result<PathBuf, ResolveError>>;
+    pub fn known(&self, event_fsid: EventFsid, handle: &[u8]) -> Option<PathBuf>;
     pub fn resolve_events(&self, events: &mut [FidEvent<'_>]) -> Resolution;
 
     // Recording: the same calls with a memo to teach, and one pass more.
-    pub fn resolve_handle_memo<M: PathMemo + ?Sized>(&self, memo: &M, fsid: Fsid, handle: &[u8]) -> io::Result<PathBuf>;
-    pub fn resolve_event_memo<M: PathMemo + ?Sized>(&self, memo: &M, event: &mut FidEvent<'_>) -> EventResolution;
-    pub fn resolve_events_memo<M: PathMemo + ?Sized>(&self, memo: &M, events: &mut [FidEvent<'_>]) -> Resolution;
+    pub fn resolve_handle_memo<M: PathMemo + ?Sized>(&self, memo: &M,
+        event_fsid: EventFsid, handle: &[u8]) -> Result<PathBuf, ResolveError>;
+    pub fn resolve_event_memo<M: PathMemo + ?Sized>(&self, memo: &M,
+        event: &mut FidEvent<'_>) -> EventResolution;
+    pub fn resolve_events_memo<M: PathMemo + ?Sized>(&self, memo: &M,
+        events: &mut [FidEvent<'_>]) -> Resolution;
 }
 
 pub struct Resolution { pub resolved: usize, pub already_resolved: usize,
                         pub unresolved: usize, pub passes: usize }   // Default, Copy
-pub enum EventResolution { Resolved, AlreadyResolved, NothingToResolve, Unresolvable } // non_exhaustive
+pub enum EventResolution { Resolved, AlreadyResolved, NothingToResolve,
+                           Unresolvable(ResolveErrorKind) }           // non_exhaustive
+
+pub enum ResolveError {
+    NoStoreHit { event_fsid: EventFsid },
+    InvalidHandle,
+    InvalidName,
+    NoCandidate { event_fsid: Option<EventFsid>, registered: usize },
+    Attempts { event_fsid: Option<EventFsid>, tried: usize, last: io::Error },
+    Unidentified { event_fsid: Option<EventFsid>, tried: usize, path: PathBuf },
+}                                                                    // non_exhaustive
+pub enum ResolveErrorKind {
+    NoStoreHit, InvalidHandle, InvalidName, NoHandle,
+    NoCandidate { registered: usize }, Attempts { errno: i32 }, Unidentified,
+}                                                                    // non_exhaustive
 ```
 
 ### `response`
@@ -429,7 +460,7 @@ Each is the syscall and nothing else: arguments unchanged, return value an `Owne
 
 ### `prelude`
 
-`prelude::*` re-exports `consts::*`; `Candidate`, `FileHandle`, `Fsid`, `HandleCache`, `Mounts`, `NoCache`, `PathMemo`, `PathStore`, `fsid_of_fd`, `fsid_of_path`, `handle_from_fd`, `name_to_handle_at`, `open_by_handle_at`, `resolve_file_handle`, `resolve_file_handle_in`; `EventResolution`, `PathResolver`, `Resolution`; `fanotify_init`, `fanotify_mark`; and `EventReader`, `EventStop`, `Fanotify`, `FanotifyError`, `FanotifyResponse`, `FdEvent`, `FdEventReader`, `FidEvent`, `ParseReport`, `Pidfd`, `RenameSide`, `Result`, `parse_fd_events`, `parse_fid_events`, `parse_fid_events_into`, `parse_fid_events_reported`.
+`prelude::*` re-exports `consts::*`; `Candidate`, `EventFsid`, `FileHandle`, `Fsid`, `HandleCache`, `Mounts`, `NoCache`, `PathMemo`, `PathStore`, `ResolveError`, `ResolveErrorKind`, `handle_from_fd`, `name_to_handle_at`, `open_by_handle_at`, `resolve_file_handle`, `resolve_file_handle_in`, `statfs_fsid_of_fd`, `statfs_fsid_of_path`; `EventResolution`, `PathResolver`, `Resolution`; `fanotify_init`, `fanotify_mark`; and `EventReader`, `EventStop`, `Fanotify`, `FanotifyError`, `FanotifyResponse`, `FdEvent`, `FdEventReader`, `FidEvent`, `ParseReport`, `Pidfd`, `RenameSide`, `Result`, `parse_fd_events`, `parse_fid_events`, `parse_fid_events_into`, `parse_fid_events_reported`.
 
 It is curated rather than `pub use crate::*`: the modules `fd`, `fid`, `handle`, `resolve` and `response` stay unglobbed, so a caller that wants an item outside the list names its module.
 

@@ -306,8 +306,8 @@ pub use fid::{
 };
 pub use group::{EventReader, Fanotify, FdEventReader};
 pub use handle::{
-    Candidate, FileHandle, Fsid, HandleCache, Mounts, NoCache, PathMemo, PathStore,
-    resolve_file_handle, resolve_file_handle_in,
+    Candidate, EventFsid, FileHandle, Fsid, HandleCache, Mounts, NoCache, PathMemo, PathStore,
+    ResolveError, ResolveErrorKind, resolve_file_handle, resolve_file_handle_in,
 };
 pub use parse::{EventStop, ParseReport};
 pub use resolve::{EventResolution, PathResolver, Resolution};
@@ -341,9 +341,9 @@ pub use response::FanotifyResponse;
 pub mod prelude {
     pub use crate::consts::*;
     pub use crate::handle::{
-        Candidate, FileHandle, Fsid, HandleCache, Mounts, NoCache, PathMemo, PathStore, fsid_of_fd,
-        fsid_of_path, handle_from_fd, name_to_handle_at, open_by_handle_at, resolve_file_handle,
-        resolve_file_handle_in,
+        Candidate, EventFsid, FileHandle, Fsid, HandleCache, Mounts, NoCache, PathMemo, PathStore,
+        ResolveError, ResolveErrorKind, handle_from_fd, name_to_handle_at, open_by_handle_at,
+        resolve_file_handle, resolve_file_handle_in, statfs_fsid_of_fd, statfs_fsid_of_path,
     };
     pub use crate::resolve::{EventResolution, PathResolver, Resolution};
     pub use crate::sys::{fanotify_init, fanotify_mark};

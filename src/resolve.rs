@@ -26,7 +26,7 @@
 //! | Question | Answer |
 //! |---|---|
 //! | Where does learned knowledge live? | The [`PathStore`] you pass, or [`HandleCache`] if you name none |
-//! | Which descriptors may answer? | The [`Mounts`] you add, each probed for its fsid |
+//! | Which descriptors may answer? | The [`Mounts`] you add, each registered for an event fsid |
 //! | May a syscall be spent at all? | [`PathResolver::set_syscall_fallback`] |
 //! | What if the answer is a deleted object? | Reported, not cleaned up — see [`FidEvent::is_deleted`] |
 //!
@@ -105,7 +105,7 @@
 //!   forgets one handle, and a caller-supplied store may be an LRU, a TTL map or
 //!   a persisted log with no enumeration at all.  Invalidate coarsely: with one
 //!   filesystem watched, [`HandleCache::clear`]; with several,
-//!   [`HandleCache::forget_filesystem`].  Descendants are on the same filesystem
+//!   [`HandleCache::forget_scope`].  Descendants are in the same event-fsid scope
 //!   (a cross-filesystem move is a copy and an unlink, not a rename), so that
 //!   level is the precise-enough granularity.  A TTL or bounded store is the
 //!   other valid answer: stale for a window, bounded in memory.
@@ -143,12 +143,14 @@
 //! this section is about.
 
 use std::ffi::OsStr;
-use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use crate::fid::FidEvent;
-use crate::handle::{Fsid, HandleCache, Mounts, PathMemo, PathStore, resolve_file_handle_in};
+use crate::handle::{
+    EventFsid, HandleCache, Mounts, PathMemo, PathStore, ResolveError, ResolveErrorKind,
+    resolve_file_handle_in,
+};
 
 /// Resolves the handles of FID events against a store the caller owns.
 ///
@@ -188,10 +190,10 @@ impl<'a, C: PathStore + ?Sized> PathResolver<'a, C> {
 
     /// Allow or forbid spending `open_by_handle_at`.
     ///
-    /// With it off, this resolver answers only from its [`PathStore`] and the
-    /// mounts' [`fsid_of_fd`](crate::handle::fsid_of_fd) probes: no privileged
-    /// call is made, so an unprivileged process gets `EPERM` never and
-    /// [`EXDEV`](libc::EXDEV) whenever the store has not been taught the answer.
+    /// With it off, this resolver answers only from its [`PathStore`]: no
+    /// privileged call is made, so an unprivileged process never gets `EPERM`.
+    /// A store miss is [`ResolveError::NoStoreHit`], which converts to
+    /// [`EXDEV`](libc::EXDEV) for callers that want the old errno shape.
     ///
     /// That makes this the knob for a caller who fills the store some other way
     /// — from a tree walk of its own, from a previous run, from
@@ -215,34 +217,40 @@ impl<'a, C: PathStore + ?Sized> PathResolver<'a, C> {
 
     /// Resolve one handle, using the store first and the syscall only if needed.
     ///
-    /// Never returns the `None`-means-five-things answer: `EPERM` is the missing
-    /// capability, `ESTALE` a handle the filesystem cannot decode (`ENOENT` and
-    /// `EOPNOTSUPP` are not in this call's vocabulary), `EXDEV` no descriptor on
-    /// that filesystem, `EINVAL` a malformed handle.  A descriptor whose fsid
-    /// could not be learned is tried rather than skipped, since not knowing is
-    /// not evidence of a mismatch.
+    /// Returns a [`ResolveError`] rather than a bare errno: `NoStoreHit` when
+    /// the store has no answer and syscall fallback is off, `NoCandidate` when no
+    /// descriptor answers for the event fsid, `Attempts` carrying the last
+    /// kernel error, `InvalidHandle` for malformed bytes, and `Unidentified`
+    /// when a handle opened but no path named the opened object.  A descriptor
+    /// whose fsid could not be learned is tried rather than skipped, since not
+    /// knowing is not evidence of a mismatch.
     ///
     /// **A hit is borrowed and no syscall is spent**: the store answers from what
     /// it holds, which is the whole point of [`PathStore::with_path`] taking
-    /// `&self` and handing the borrow to your closure.  Drop the entry with
+    /// `&self` and handing the borrow to your closure.  A hit is trusted; the
+    /// path-identity check is part of a syscall resolution.  Drop the entry with
     /// [`PathMemo::forget`] to ask the filesystem again.
     ///
     /// A hit still costs the returned `PathBuf` — the answer has to be owned to
     /// leave the store — while a miss builds one from a `readlink`.  Neither is a
     /// copy of what the store already held on top of that, which is what an owned
     /// store lookup made it.
-    pub fn resolve_handle(&self, fsid: Fsid, handle: &[u8]) -> io::Result<PathBuf> {
-        if let Some(path) = self.store.with_path(fsid, handle, Path::to_path_buf) {
+    pub fn resolve_handle(
+        &self,
+        event_fsid: EventFsid,
+        handle: &[u8],
+    ) -> Result<PathBuf, ResolveError> {
+        if let Some(path) = self.store.with_path(event_fsid, handle, Path::to_path_buf) {
             return Ok(path);
         }
         if !self.syscall_fallback {
-            return Err(io::Error::from_raw_os_error(libc::EXDEV));
+            return Err(ResolveError::NoStoreHit { event_fsid });
         }
 
         // The candidates are walked in place: no `Vec` per miss, which is what
-        // `resolve_file_handle_in` taking an iterator buys — and the fsids were
-        // learned when the mounts were added, so this spends no `fstatfs`.
-        resolve_file_handle_in(self.mounts.candidates(), Some(fsid), handle)
+        // `resolve_file_handle_in` taking an iterator buys — and the claims were
+        // recorded when the mounts were added, so this spends no `fstatfs`.
+        resolve_file_handle_in(self.mounts.candidates(), Some(event_fsid), handle)
     }
 
     /// Resolve one handle and record the answer, for a caller that is willing to
@@ -255,11 +263,11 @@ impl<'a, C: PathStore + ?Sized> PathResolver<'a, C> {
     pub fn resolve_handle_memo<M: PathMemo + ?Sized>(
         &self,
         memo: &M,
-        fsid: Fsid,
+        event_fsid: EventFsid,
         handle: &[u8],
-    ) -> io::Result<PathBuf> {
-        let path = self.resolve_handle(fsid, handle)?;
-        memo.remember(fsid, handle, &path);
+    ) -> Result<PathBuf, ResolveError> {
+        let path = self.resolve_handle(event_fsid, handle)?;
+        memo.remember(event_fsid, handle, &path);
         Ok(path)
     }
 
@@ -300,15 +308,17 @@ impl<'a, C: PathStore + ?Sized> PathResolver<'a, C> {
     ///
     /// The name is validated before the directory half is resolved, so a rejected
     /// name never causes a syscall.
-    pub fn resolve_dir(&self, fsid: Fsid, handle: &[u8], name: &[u8]) -> io::Result<PathBuf> {
+    pub fn resolve_dir(
+        &self,
+        event_fsid: EventFsid,
+        handle: &[u8],
+        name: &[u8],
+    ) -> Result<PathBuf, ResolveError> {
         // Validate before anything is resolved, so a name that cannot be a name
         // never causes a syscall.
         if !name.is_empty() && name != b"." {
             if name.contains(&b'/') || name.contains(&0) || name == b".." {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "entry name must be one path component",
-                ));
+                return Err(ResolveError::InvalidName);
             }
             // A Linux filename is bytes, not text; `PathBuf::push` is what keeps
             // a name that is not UTF-8 intact while joining the way a path joins
@@ -316,23 +326,23 @@ impl<'a, C: PathStore + ?Sized> PathResolver<'a, C> {
             // `//name`.  The directory half is joined *inside* the store's
             // closure, so a hit costs this one allocation and no copy of the
             // directory on top of it.
-            if let Some(path) = self.store.with_path(fsid, handle, |dir| {
+            if let Some(path) = self.store.with_path(event_fsid, handle, |dir| {
                 let mut path = dir.to_path_buf();
                 path.push(OsStr::from_bytes(name));
                 path
             }) {
                 return Ok(path);
             }
-        } else if let Some(path) = self.store.with_path(fsid, handle, Path::to_path_buf) {
+        } else if let Some(path) = self.store.with_path(event_fsid, handle, Path::to_path_buf) {
             // The path *is* the directory: no join, and the only cost is the copy
             // the answer has to be made of.
             return Ok(path);
         }
 
         if !self.syscall_fallback {
-            return Err(io::Error::from_raw_os_error(libc::EXDEV));
+            return Err(ResolveError::NoStoreHit { event_fsid });
         }
-        let dir = resolve_file_handle_in(self.mounts.candidates(), Some(fsid), handle)?;
+        let dir = resolve_file_handle_in(self.mounts.candidates(), Some(event_fsid), handle)?;
         if name.is_empty() || name == b"." {
             return Ok(dir);
         }
@@ -387,30 +397,41 @@ impl<'a, C: PathStore + ?Sized> PathResolver<'a, C> {
         // event, which does own it — that is the one copy resolution makes, and
         // a caller that would rather not make it reads the handle and name and
         // resolves lazily.
-        if let Some(handle) = event.dfid_name_handle()
-            && let Ok(path) = self.resolve_dir(fsid, handle, event.dfid_name_raw())
-        {
-            event.set_path(path);
-            return EventResolution::Resolved;
+        let mut last = ResolveErrorKind::NoHandle;
+
+        if let Some(handle) = event.dfid_name_handle() {
+            match self.resolve_dir(fsid, handle, event.dfid_name_raw()) {
+                Ok(path) => {
+                    event.set_path(path);
+                    return EventResolution::Resolved;
+                }
+                Err(error) => last = error.kind(),
+            }
         }
 
         if let Some(side) = event.rename_source() {
             // A rename names parents, not the object, so the source side is the
             // only thing this event can carry a path for.
-            if let Ok(path) = self.resolve_dir(fsid, side.handle(), side.name().as_bytes()) {
-                event.set_path(path);
-                return EventResolution::Resolved;
+            match self.resolve_dir(fsid, side.handle(), side.name().as_bytes()) {
+                Ok(path) => {
+                    event.set_path(path);
+                    return EventResolution::Resolved;
+                }
+                Err(error) => last = error.kind(),
             }
         }
 
-        if let Some(handle) = event.self_handle()
-            && let Ok(path) = self.resolve_handle(fsid, handle)
-        {
-            event.set_path(path);
-            return EventResolution::Resolved;
+        if let Some(handle) = event.self_handle() {
+            match self.resolve_handle(fsid, handle) {
+                Ok(path) => {
+                    event.set_path(path);
+                    return EventResolution::Resolved;
+                }
+                Err(error) => last = error.kind(),
+            }
         }
 
-        EventResolution::Unresolvable
+        EventResolution::Unresolvable(last)
     }
 
     /// [`resolve_event`](Self::resolve_event), recording what it learns.
@@ -431,37 +452,49 @@ impl<'a, C: PathStore + ?Sized> PathResolver<'a, C> {
             return EventResolution::NothingToResolve;
         };
 
-        if let Some(handle) = event.dfid_name_handle()
-            && let Ok(path) = self.resolve_dir(fsid, handle, event.dfid_name_raw())
-        {
-            // The parent is now in the store.  So is the entry itself when the
-            // record named one: an event about that same object arriving later
-            // carries `FID`/`DFID` — no name — and the path just derived is
-            // byte-identical to what resolving that handle alone would produce,
-            // so storing it cannot contradict the parent.
-            if let Some(self_handle) = event.self_handle() {
-                memo.remember(fsid, self_handle, &path);
+        let mut last = ResolveErrorKind::NoHandle;
+
+        if let Some(handle) = event.dfid_name_handle() {
+            match self.resolve_dir(fsid, handle, event.dfid_name_raw()) {
+                Ok(path) => {
+                    // The parent is now in the store.  So is the entry itself when
+                    // the record named one: an event about that same object
+                    // arriving later carries `FID`/`DFID` — no name — and the
+                    // path just derived is byte-identical to what resolving that
+                    // handle alone would produce, so storing it cannot contradict
+                    // the parent.
+                    if let Some(self_handle) = event.self_handle() {
+                        memo.remember(fsid, self_handle, &path);
+                    }
+                    event.set_path(path);
+                    return EventResolution::Resolved;
+                }
+                Err(error) => last = error.kind(),
             }
-            event.set_path(path);
-            return EventResolution::Resolved;
         }
 
-        if let Some(side) = event.rename_source()
-            && let Ok(path) = self.resolve_dir(fsid, side.handle(), side.name().as_bytes())
-        {
-            event.set_path(path);
-            return EventResolution::Resolved;
+        if let Some(side) = event.rename_source() {
+            match self.resolve_dir(fsid, side.handle(), side.name().as_bytes()) {
+                Ok(path) => {
+                    event.set_path(path);
+                    return EventResolution::Resolved;
+                }
+                Err(error) => last = error.kind(),
+            }
         }
 
-        if let Some(handle) = event.self_handle()
-            && let Ok(path) = self.resolve_handle(fsid, handle)
-        {
-            memo.remember(fsid, handle, &path);
-            event.set_path(path);
-            return EventResolution::Resolved;
+        if let Some(handle) = event.self_handle() {
+            match self.resolve_handle(fsid, handle) {
+                Ok(path) => {
+                    memo.remember(fsid, handle, &path);
+                    event.set_path(path);
+                    return EventResolution::Resolved;
+                }
+                Err(error) => last = error.kind(),
+            }
         }
 
-        EventResolution::Unresolvable
+        EventResolution::Unresolvable(last)
     }
 
     /// Resolve the target side of a rename event, which
@@ -484,7 +517,10 @@ impl<'a, C: PathStore + ?Sized> PathResolver<'a, C> {
     /// The event does not necessarily carry the moved object's handle either:
     /// `FAN_RENAME` names its two parents unless the group was created with
     /// [`FAN_REPORT_TARGET_FID`](crate::consts::FAN_REPORT_TARGET_FID).
-    pub fn resolve_rename_target(&self, event: &FidEvent<'_>) -> Option<io::Result<PathBuf>> {
+    pub fn resolve_rename_target(
+        &self,
+        event: &FidEvent<'_>,
+    ) -> Option<Result<PathBuf, ResolveError>> {
         let (Some(fsid), Some(side)) = (event.fsid(), event.rename_target()) else {
             return None;
         };
@@ -499,10 +535,10 @@ impl<'a, C: PathStore + ?Sized> PathResolver<'a, C> {
     /// filesystem and without paying for an answer.
     ///
     /// ```
-    /// use fanotify_fid::handle::{Fsid, HandleCache, Mounts, PathMemo};
+    /// use fanotify_fid::handle::{EventFsid, HandleCache, Mounts, PathMemo};
     /// use fanotify_fid::resolve::PathResolver;
     ///
-    /// let fsid: Fsid = (0x5eed, 1);
+    /// let fsid = EventFsid::from_raw((0x5eed, 1));
     /// let store = HandleCache::new();
     /// PathMemo::remember(&store, fsid, &[7; 12], std::path::Path::new("/srv/data"));
     /// let mounts = Mounts::new();
@@ -524,8 +560,8 @@ impl<'a, C: PathStore + ?Sized> PathResolver<'a, C> {
     /// handle repeatedly: resolve the parent once, then look it up here for the
     /// rest of the batch.  An entry a caller wants to *invalidate* is
     /// [`PathMemo::forget`].
-    pub fn known(&self, fsid: Fsid, handle: &[u8]) -> Option<PathBuf> {
-        self.store.with_path(fsid, handle, Path::to_path_buf)
+    pub fn known(&self, event_fsid: EventFsid, handle: &[u8]) -> Option<PathBuf> {
+        self.store.with_path(event_fsid, handle, Path::to_path_buf)
     }
 
     /// Resolve a batch, repeating until no further event can be resolved.
@@ -564,7 +600,7 @@ impl<'a, C: PathStore + ?Sized> PathResolver<'a, C> {
             match self.resolve_event(event) {
                 EventResolution::Resolved => newly += 1,
                 EventResolution::AlreadyResolved => already += 1,
-                EventResolution::NothingToResolve | EventResolution::Unresolvable => {
+                EventResolution::NothingToResolve | EventResolution::Unresolvable(_) => {
                     unresolved += 1;
                 }
             }
@@ -600,7 +636,7 @@ impl<'a, C: PathStore + ?Sized> PathResolver<'a, C> {
                 match self.resolve_event_memo(memo, event) {
                     EventResolution::Resolved => newly += 1,
                     EventResolution::AlreadyResolved => already += 1,
-                    EventResolution::NothingToResolve | EventResolution::Unresolvable => {
+                    EventResolution::NothingToResolve | EventResolution::Unresolvable(_) => {
                         unresolved += 1;
                     }
                 }
@@ -662,7 +698,8 @@ pub struct Resolution {
     /// part new.
     pub already_resolved: usize,
     /// Events left without a path: [`EventResolution::NothingToResolve`] and
-    /// [`EventResolution::Unresolvable`] together.
+    /// [`EventResolution::Unresolvable`] together.  The latter's payload says
+    /// why, per event.
     ///
     /// Their handles and names are still on the events; which of the two it was
     /// is per-event, from [`PathResolver::resolve_event`].
@@ -694,8 +731,9 @@ pub enum EventResolution {
     /// Its records name no object with a filesystem — an overflow, or a mount
     /// event, which names a mount rather than a file.
     NothingToResolve,
-    /// It names an object, and the answer was not available: no capability, no
-    /// descriptor on that filesystem, or an object the filesystem cannot decode.
-    /// The handles and names are still on the event.
-    Unresolvable,
+    /// It names an object, and the answer was not available.  The payload says
+    /// why: no descriptor for that event fsid, candidates tried and failed, a
+    /// handle that opened without an identifying path, or the syscall fallback
+    /// disabled.  The handles and names are still on the event.
+    Unresolvable(ResolveErrorKind),
 }

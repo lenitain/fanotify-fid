@@ -11,7 +11,9 @@ mod common;
 use common::{Capabilities, mount_fd_of, tmpdir};
 use fanotify_fid::consts::*;
 use fanotify_fid::fid::{INFO_HEADER_SIZE, METADATA_SIZE};
-use fanotify_fid::handle::{fsid_of_fd, handle_from_fd, name_to_handle_at, resolve_file_handle};
+use fanotify_fid::handle::{
+    EventFsid, handle_from_fd, name_to_handle_at, resolve_file_handle, statfs_fsid_of_fd,
+};
 use fanotify_fid::{Fanotify, FidEvent};
 
 /// A FID group marked on `dir` for the entry events this module is about.
@@ -53,8 +55,8 @@ fn a_dfid_name_event_carries_the_parent_handle_the_kernel_reports() {
     );
 
     // And the fsid must be that directory's filesystem.
-    let expected_fsid = fsid_of_fd(std::fs::File::open(dir.path()).unwrap()).unwrap();
-    assert_eq!(event.fsid(), Some(expected_fsid));
+    let expected_fsid = statfs_fsid_of_fd(std::fs::File::open(dir.path()).unwrap()).unwrap();
+    assert_eq!(event.fsid(), Some(EventFsid::from_raw(expected_fsid)));
 }
 
 #[test]
@@ -99,7 +101,8 @@ fn a_parent_handle_resolves_back_to_the_parent_path() {
 
     let mount_fds = [mount_fd_of(dir.path()).unwrap()];
     let handle = event.dfid_name_handle().unwrap();
-    let resolved = resolve_file_handle(&mount_fds, event.fsid(), handle);
+    let resolved =
+        resolve_file_handle(&mount_fds, event.fsid(), handle).map_err(std::io::Error::from);
 
     match resolved {
         Ok(parent) => {

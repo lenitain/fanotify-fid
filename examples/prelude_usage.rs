@@ -28,13 +28,14 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     // is learned, and the resolver only borrows both.
     let mounts = Mounts::new().with_fd(std::fs::File::open("/tmp")?)?;
     let store = HandleCache::new();
-    PathMemo::remember(&store, (0, 1), &[1, 2, 3], std::path::Path::new("/tmp"));
+    let fsid = EventFsid::from_raw((0, 1));
+    PathMemo::remember(&store, fsid, &[1, 2, 3], std::path::Path::new("/tmp"));
     let resolver = PathResolver::new(&store, &mounts);
-    let _ = resolver.known((0, 1), &[1, 2, 3]);
+    let _ = resolver.known(fsid, &[1, 2, 3]);
     let _ = EventResolution::Resolved;
 
     // And the free functions are in scope too.
     let _ = handle_from_fd(std::fs::File::open("/tmp")?)?;
-    let _ = fsid_of_path("/tmp")?;
+    let _ = statfs_fsid_of_path("/tmp")?;
     Ok(())
 }
