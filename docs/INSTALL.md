@@ -19,7 +19,7 @@ Or add the dependency directly:
 
 ```toml
 [dependencies]
-fanotify-fid = "0.9"
+fanotify-fid = "0.10"
 ```
 
 Use the version you tested. The published crate may lag behind this checkout; use a git dependency if you need the API described here.
